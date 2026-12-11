@@ -85,8 +85,6 @@ export const ColoniaRepository = {
     const nuevoUUID = uuidv4();
     const ultimoID = await ColoniaRepository.ultimoID();
     const nuevoIntID = ultimoID ? ultimoID.id_intcolonia + 1 : 1;
-    console.log(nuevoUUID);
-    console.log(nuevoIntID);
 
     return await Colonia.create({
       id_colonia: nuevoUUID,

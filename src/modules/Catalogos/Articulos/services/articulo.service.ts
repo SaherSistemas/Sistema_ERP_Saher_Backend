@@ -12,6 +12,9 @@ export const ArticuloService = {
   getBycodBarroNombre: async (query: string) => {
     return await ArticuloRepository.getBycodBarroNombre(query);
   },
+  buscarConExistencia: async (query: string, id_empresa: string) => {
+    return await ArticuloRepository.buscarConExistencia(query, id_empresa);
+  },
   getByCodigoBarras: async (cod_barr_artic: string) => {
     return await ArticuloRepository.getByCodigoBarras(cod_barr_artic);
   },

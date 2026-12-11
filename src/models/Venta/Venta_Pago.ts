@@ -43,5 +43,22 @@ class Venta_Pago extends Model {
     type: DataType.DECIMAL(12, 2),
   })
   declare monto: number;
+
+  // ── Datos de la terminal bancaria (solo pagos con tarjeta cobrados por terminal) ──
+  @Column({ type: DataType.STRING(30), allowNull: true })
+  declare autorizacion_terminal: string | null;
+
+  @Column({ type: DataType.STRING(60), allowNull: true })
+  declare referencia_terminal: string | null;
+
+  @Column({ type: DataType.STRING(4), allowNull: true })
+  declare ultimos4_tarjeta: string | null;
+
+  @Column({ type: DataType.STRING(20), allowNull: true })
+  declare marca_tarjeta: string | null;
+
+  /** MANUAL | SIMULADOR | PAX ... (cómo se obtuvo la aprobación) */
+  @Column({ type: DataType.STRING(20), allowNull: true })
+  declare modo_terminal: string | null;
 }
 export default Venta_Pago;

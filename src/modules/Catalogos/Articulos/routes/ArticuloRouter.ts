@@ -8,6 +8,7 @@ const router = Router();
 
 router.post('/', ArticuloController.create);
 router.get('/buscar', ArticuloController.getBycodBarroNombre);
+router.get('/buscar-existencia', authMiddleware, ArticuloController.buscarConExistencia);
 router.get('/buscarPorCodigoBarras/:cod_barr_artic', ArticuloController.getByCodigoBarras);
 router.get('/paraVenta/:cantidad/:cod_barr_artic', ArticuloController.getAllParaVenta);
 router.get('/', authMiddleware, ArticuloController.getAllPaginados);

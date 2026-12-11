@@ -237,28 +237,9 @@ export const Presupuesto_EmpleadoRepository = {
    */
   getMontoEnEsperaRetos: async (id_empleado: string, id_empresa: string, anio: number, mes: number): Promise<number> => {
     const periodo_ref_mensual = `${anio}-${String(mes).padStart(2, '0')}`;
-    const result = await Progreso_Reto.findOne({
-      attributes: [[fn('COALESCE', fn('SUM', col('progreso_reto.monto_en_espera')), literal('0')), 'total']],
-      where: {
-        id_empleado,
-        completado: false,
-      },
-      include: [{
-        model: Reto,
-        attributes: [],
-        where: {
-          id_empresa,
-          excluye_monto_hasta_completar: true,
-        },
-        required: true,
-      }],
-      // Solo periodos dentro del mes
-      // periodo_ref puede ser '2026-07' (mensual) o '2026-07-Q1' (quincenal)
-      raw: true,
-    }) as any;
-
-    // Filtramos en memoria los registros del mes para no necesitar LIKE en ORM
-    // La consulta anterior trae todo; la siguiente limita al mes correcto
+    // (Antes había aquí un findOne con SUM + include que generaba un SQL inválido y tumbaba todo el perfil del empleado; su resultado
+    // nunca se usaba: el total se calcula abajo con las filas del mes.)
+    // Se traen las filas pendientes y se filtran en memoria las del mes (periodo_ref puede ser '2026-07' o '2026-07-Q1')
     const rows = await Progreso_Reto.findAll({
       attributes: ['monto_en_espera', 'periodo_ref'],
       where: {

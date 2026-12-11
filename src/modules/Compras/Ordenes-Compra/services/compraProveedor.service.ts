@@ -513,6 +513,49 @@ export const compraProveedorService = {
         return await Compra_ProveedorRepository.marcarCompraProveedorComoRecibida(id_comp, id_empleado);
     },
 
+    // Borra una orden Capturada que NO se ha enviado al proveedor y no tiene nada recibido, facturado ni negado.
+    eliminarOrdenCapturada: async (id_comp: string, usuario = '') => {
+        const t = await dbLocal.transaction();
+        try {
+            const [orden] = await dbLocal.query<any>(`
+                SELECT cp.id_comp, cp.id_compra_general, cp.estado_comp, cp.fecha_enviada_proveedor, cp.fin_de_registro_lotes, p.nomcort_prove
+                FROM compra_proveedor cp LEFT JOIN proveedor p ON p.id_prove = cp.idprove_comp
+                WHERE cp.id_comp = :id FOR UPDATE OF cp`,
+                { type: QueryTypes.SELECT, replacements: { id: id_comp }, transaction: t });
+            if (!orden) throw new Error('La orden no existe.');
+            if (orden.estado_comp !== 'A' && orden.estado_comp !== 'C') throw new Error('Solo se pueden borrar órdenes en estado Capturada o Capturando.');
+            if (orden.fecha_enviada_proveedor) throw new Error('La orden ya se envió al proveedor; no se puede borrar.');
+            if (orden.fin_de_registro_lotes) throw new Error('La orden ya tiene lotes registrados; no se puede borrar.');
+
+            const [uso] = await dbLocal.query<any>(`
+                SELECT (SELECT count(*) FROM detalle_compra_recibido  WHERE idcompr_detcomprec   = :id)::int AS recibidos,
+                       (SELECT count(*) FROM factura_compra_proveedor WHERE id_compra_prove_factura = :id)::int AS facturas,
+                       (SELECT count(*) FROM detalle_compra_negados   WHERE idcompr_detcompneg   = :id)::int AS negados`,
+                { type: QueryTypes.SELECT, replacements: { id: id_comp }, transaction: t });
+            if (uso.recibidos || uso.facturas || uso.negados) {
+                throw new Error('La orden ya tiene recibido, factura o negados; no se puede borrar.');
+            }
+
+            await dbLocal.query(`DELETE FROM compra_proveedor_vencida WHERE id_comp = :id`, { replacements: { id: id_comp }, transaction: t });
+            const [, borrados]: any = await dbLocal.query(`DELETE FROM detalle_compra_solicitado WHERE idcompr_detcompsol = :id`, { replacements: { id: id_comp }, transaction: t });
+            await dbLocal.query(`DELETE FROM compra_proveedor WHERE id_comp = :id`, { replacements: { id: id_comp }, transaction: t });
+            // Si ya no quedan órdenes en la compra general, se borra también (si no, queda una compra vacía en el panel).
+            await dbLocal.query(`
+                DELETE FROM compra_general cg
+                WHERE cg.id_compra_general = :idg AND cg.fecha_completa_fin IS NULL
+                  AND NOT EXISTS (SELECT 1 FROM compra_proveedor cp WHERE cp.id_compra_general = cg.id_compra_general)`,
+                { replacements: { idg: orden.id_compra_general }, transaction: t });
+            await t.commit();
+
+            const renglones = Number(borrados?.rowCount ?? 0);
+            console.warn(`[eliminarOrdenCapturada] Orden ${id_comp} (${String(orden.nomcort_prove ?? '').trim()}) borrada con ${renglones} artículos por ${usuario}`);
+            return { proveedor: String(orden.nomcort_prove ?? '').trim(), renglones };
+        } catch (e) {
+            await t.rollback();
+            throw e;
+        }
+    },
+
     reabrirParaNuevaFactura: async (id_comp: string) => {
         return await Compra_ProveedorRepository.reabrirParaNuevaFactura(id_comp);
     },

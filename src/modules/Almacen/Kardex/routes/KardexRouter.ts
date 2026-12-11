@@ -5,6 +5,9 @@ const router = Router();
 
 router.get('/movimientos', KardexController.obtenerMovimientos);
 
+// GET /api/almacen/kardex/empresas → sucursales que el usuario puede consultar (selector de la pantalla de Kardex)
+router.get('/empresas', KardexController.obtenerEmpresas);
+
 // GET /api/almacen/kardex/articulo/:id_articulo?fecha_inicio&fecha_fin → kardex del artículo con saldo corrido
 router.get('/articulo/:id_articulo', KardexController.obtenerKardexArticulo);
 

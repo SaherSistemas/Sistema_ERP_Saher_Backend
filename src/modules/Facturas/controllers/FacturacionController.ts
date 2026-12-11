@@ -2,6 +2,8 @@ import fs from 'fs';
 import type { Request, Response } from 'express';
 import type { AuthedRequest } from '../../../middleware/auth';
 import { FacturacionService } from '../services/Facturacion.service';
+import { EnvioCorreoFacturaService } from '../services/EnvioCorreoFactura.service';
+import { PdfLotesFacturaService } from '../services/PdfLotesFactura.service';
 import { FacturacionRepository } from '../repositories/Facturacion.repository';
 import Facturas from '../model/Facturas.model';
 import { dbLocal } from '../../../config/db';
@@ -20,6 +22,38 @@ export class FacturacionController {
         } catch (error: any) {
             console.error(error);
             res.status(500).json({ message: error?.message ?? 'Error desconocido' });
+        }
+    };
+
+    // POST /api/facturas/:id_factura/enviar-correo   body { correo?: string }  → reenvía XML + PDF (manual, aunque ya se haya mandado)
+    static enviarCorreo = async (req: AuthedRequest, res: Response) => {
+        try {
+            const r = await EnvioCorreoFacturaService.enviar(req.params.id_factura, { forzar: true, correo: req.body?.correo, enviadoPor: req.user?.id_user ?? null });
+            const status = r.estado === 'ENVIADO' ? 200 : r.estado === 'OMITIDO' ? 400 : 502;
+            res.status(status).json({ ...r, message: r.estado === 'ENVIADO' ? `Enviada a ${r.destinatarios.join(', ')}` : (r.motivo ?? 'No se pudo enviar.') });
+        } catch (error: any) {
+            console.error('[enviarCorreo]', error);
+            res.status(500).json({ message: error?.message ?? 'Error al enviar el correo.' });
+        }
+    };
+
+    // POST /api/facturas/enviar-correo-varias   body { ids: string[], correo?: string }  → un correo por cliente con el XML + PDF de todas sus facturas
+    static enviarCorreoVarias = async (req: AuthedRequest, res: Response) => {
+        try {
+            const ids = Array.isArray(req.body?.ids) ? req.body.ids.map(String) : [];
+            res.json(await EnvioCorreoFacturaService.enviarVarias(ids, { correo: req.body?.correo, enviadoPor: req.user?.id_user ?? null }));
+        } catch (error: any) {
+            console.error('[enviarCorreoVarias]', error);
+            res.status(400).json({ message: error?.message ?? 'Error al enviar los correos.' });
+        }
+    };
+
+    // GET /api/facturas/:id_factura/envios-correo  → historial de envíos de esa factura
+    static historialCorreos = async (req: AuthedRequest, res: Response) => {
+        try {
+            res.json(await EnvioCorreoFacturaService.historial(req.params.id_factura));
+        } catch (error: any) {
+            res.json([]);   // si aún no existe la tabla, simplemente no hay historial
         }
     };
 
@@ -68,13 +102,23 @@ export class FacturacionController {
         }
     };
 
+    // GET /api/facturas/:id_factura/traslado-lotes
+    static getLotesTraslado = async (req: AuthedRequest, res: Response) => {
+        try {
+            res.json(await FacturacionService.getLotesTraslado(req.params.id_factura));
+        } catch (error: any) {
+            console.error('[getLotesTraslado]', error);
+            res.status(400).json({ message: error?.message ?? 'No se pudieron leer los lotes.' });
+        }
+    };
+
     // POST /api/facturas/:id_factura/traspaso-pdf
     // Genera la hoja de traspaso de un traslado (tipo T) y la regresa como PDF
     static generarTraspasoPdf = async (req: AuthedRequest, res: Response) => {
         try {
             const { id_factura } = req.params;
             const id_empresa = req.user?.id_empresa;
-            const { buffer, nombre } = await FacturacionService.generarHojaTraspaso(id_factura, id_empresa);
+            const { buffer, nombre } = await FacturacionService.generarHojaTraspaso(id_factura, id_empresa, req.body?.cambios ?? [], req.user?.username);
             res.setHeader('Content-Type', 'application/pdf');
             res.setHeader('Content-Disposition', `inline; filename="${nombre}"`);
             res.send(buffer);
@@ -90,7 +134,7 @@ export class FacturacionController {
         try {
             const { id_factura } = req.params;
             const id_empresa = req.user?.id_empresa;
-            const { buffer, nombre } = await FacturacionService.generarHojaTraslado(id_factura, id_empresa);
+            const { buffer, nombre } = await FacturacionService.generarHojaTraslado(id_factura, id_empresa, req.body?.cambios ?? [], req.user?.username);
             res.setHeader('Content-Type', 'application/pdf');
             res.setHeader('Content-Disposition', `inline; filename="${nombre}"`);
             res.send(buffer);
@@ -112,6 +156,31 @@ export class FacturacionController {
         } catch (error: any) {
             console.error('[generarPdfDetalleSAT]', error);
             res.status(400).json({ message: error?.message ?? 'No se pudo generar el detalle SAT.' });
+        }
+    };
+
+    // GET /api/facturas/:id_factura/pdf-lotes — renglones de la factura con los lotes que trae impresos
+    static getLotesImpresos = async (req: AuthedRequest, res: Response) => {
+        try {
+            res.json(await PdfLotesFacturaService.getRenglones(req.params.id_factura));
+        } catch (error: any) {
+            console.error('[getLotesImpresos]', error);
+            res.status(400).json({ message: error?.message ?? 'No se pudieron leer los lotes de la factura.' });
+        }
+    };
+
+    // POST /api/facturas/:id_factura/pdf-lotes  body: { cambios: [{ indice, lotes: [{ lote, caducidad, piezas }] }] }
+    // PDF con otro lote impreso (solo el PDF: no cambia el CFDI ni la existencia)
+    static generarPdfConLotes = async (req: AuthedRequest, res: Response) => {
+        try {
+            const { buffer, nombre } = await PdfLotesFacturaService.generar(
+                req.params.id_factura, req.body?.cambios, req.user?.username ?? 'desconocido');
+            res.setHeader('Content-Type', 'application/pdf');
+            res.setHeader('Content-Disposition', `inline; filename="${nombre}"`);
+            res.send(buffer);
+        } catch (error: any) {
+            console.error('[generarPdfConLotes]', error);
+            res.status(400).json({ message: error?.message ?? 'No se pudo generar el PDF.' });
         }
     };
 

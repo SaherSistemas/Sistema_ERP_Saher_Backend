@@ -6,11 +6,16 @@ import Empresa_Sucursal from '../../../../models/Empresa_Sucursal/Empresa_Sucurs
 import Detalle_Inventario from './Detalle_Inventario';
 
 export type TipoInventario = 'GENERAL' | 'PASILLO' | 'TARIMA' | 'UBICACION' | 'ARTICULO' | 'SIN_UBICACION' | 'ROTACION' | 'MULTILOTE';
-// Estos tipos se crean con la opción "se aplicarán cambios": si se activa, se aplican al stock como cualquier inventario;
-// si no, son solo de seguimiento (se cuentan para ver cómo van, pero no se pueden aplicar). Queda guardado en el filtro.
+// Inventario "de verdad" (se aplica al stock) o "de práctica / de seguimiento" (se cuenta para ver las diferencias, pero NUNCA
+// se aplica). Todos los tipos lo permiten: se guarda en filtro.aplicar_cambios.
+//  · Por movimiento y varios lotes (los primeros que tuvieron la opción): siguen siendo de seguimiento salvo que se pida aplicar.
+//  · Los demás tipos (general, ubicación, artículo, categoría, aleatorio…): son de verdad salvo que se marquen de práctica
+//    (aplicar_cambios === false). Así los inventarios creados antes de este cambio no se modifican.
 export const TIPOS_CON_OPCION_APLICAR: TipoInventario[] = ['ROTACION', 'MULTILOTE'];
-export const esSoloSeguimiento = (inv: { tipo_inventario: TipoInventario; filtro?: any }): boolean =>
-    TIPOS_CON_OPCION_APLICAR.includes(inv.tipo_inventario) && (inv.filtro as any)?.aplicar_cambios !== true;
+export const esSoloSeguimiento = (inv: { tipo_inventario: TipoInventario; filtro?: any }): boolean => {
+    const aplicar = (inv.filtro as any)?.aplicar_cambios;
+    return TIPOS_CON_OPCION_APLICAR.includes(inv.tipo_inventario) ? aplicar !== true : aplicar === false;
+};
 export type StatusInventario = 'BORRADOR' | 'EN_CONTEO' | 'TERMINADO' | 'APLICADO' | 'CANCELADO';
 
 @Table({ tableName: 'inventario', timestamps: true })

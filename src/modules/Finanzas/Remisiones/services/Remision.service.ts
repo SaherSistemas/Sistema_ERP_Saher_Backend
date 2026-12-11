@@ -1,4 +1,4 @@
-import { Op, Transaction } from 'sequelize';
+import { Op, QueryTypes, Transaction } from 'sequelize';
 import ListaPrecio from '../../../Comercial/Precios/model/Lista_Precio';
 import DetalleListaPrecio from '../../../Comercial/Precios/model/Detalle_Lista_Precio';
 import { dbLocal } from '../../../../config/db';
@@ -10,7 +10,118 @@ import { generarRemisionPDFBuffer } from '../helpers/remision.pdf';
 import Facturas from '../../../Facturas/model/Facturas.model';
 import Pedido_Almacen from '../../../Almacen/Pedido/model/Pedido_Almacen';
 
+
+// ── Cambiar los precios de una remisión a los de otra lista (remisión + deuda) ─────────────────────────────
+// Solo remisiones sin factura, pendientes y sin ningún pago: así la deuda se puede corregir sin dejar pagos descuadrados.
+// Las líneas que eran oferta en el pedido conservan su precio, y las que no tienen precio en la lista quedan como estaban.
+async function calcularCambioListaRemision(id_remision: string, id_lista_precio: string, t?: Transaction) {
+    const [rem] = await dbLocal.query<any>(`
+        SELECT r.id_remision, r.folio_remision, r.id_factura, r.id_pedido_alm, r.estatus_remision, r.notas,
+               r.subtotal_remision, r.iva_remision, r.total_remision,
+               (SELECT COUNT(*) FROM cuenta_por_cobrar x WHERE x.id_remision = r.id_remision) AS n_cxc,
+               (SELECT COALESCE(SUM(x.monto_pagado), 0) FROM cuenta_por_cobrar x WHERE x.id_remision = r.id_remision) AS pagado,
+               (SELECT COUNT(*) FROM pago_cxc pc JOIN cuenta_por_cobrar x ON x.id_cxc = pc.id_cxc WHERE x.id_remision = r.id_remision) AS n_pagos
+        FROM remision r WHERE r.id_remision = :id ${t ? 'FOR UPDATE OF r' : ''}`,
+        { replacements: { id: id_remision }, type: QueryTypes.SELECT, transaction: t });
+    if (!rem) throw { status: 404, message: 'Remisión no encontrada.' };
+    if (rem.id_factura) throw { status: 409, message: 'Esta remisión ya tiene una factura: el precio no se puede cambiar aquí.' };
+    if (String(rem.estatus_remision) !== 'PEN') throw { status: 409, message: 'Solo se puede cambiar el precio de una remisión pendiente de pago.' };
+    if (Number(rem.n_cxc) !== 1) throw { status: 409, message: 'La remisión no tiene una sola cuenta por cobrar: no se puede cambiar automáticamente.' };
+    if (Number(rem.pagado) > 0 || Number(rem.n_pagos) > 0) throw { status: 409, message: 'La remisión ya tiene pagos aplicados: no se puede cambiar el precio.' };
+
+    const lista = await ListaPrecio.findByPk(id_lista_precio, { attributes: ['id_lista_precio', 'nombre_lista_precio'] }) as any;
+    if (!lista) throw { status: 404, message: 'Lista de precios no encontrada.' };
+
+    const detalles = await dbLocal.query<any>(`
+        SELECT d.id_detalle_remision, d.id_articulo, d.descripcion_articulo, d.cantidad, d.precio_unitario, d.tasa_iva
+        FROM detalle_remision d WHERE d.id_remision = :id ORDER BY d."createdAt"`,
+        { replacements: { id: id_remision }, type: QueryTypes.SELECT, transaction: t });
+
+    const ofertas = new Set<string>();
+    if (rem.id_pedido_alm) {
+        const of = await dbLocal.query<any>(
+            `SELECT DISTINCT id_articulo FROM detalle_pedido_almacen WHERE id_pedido_almacen = :p AND es_oferta = true`,
+            { replacements: { p: rem.id_pedido_alm }, type: QueryTypes.SELECT, transaction: t });
+        for (const o of of) ofertas.add(o.id_articulo);
+    }
+
+    const ids = detalles.map((d: any) => d.id_articulo).filter(Boolean);
+    const precios = ids.length ? await DetalleListaPrecio.findAll({
+        where: { id_lista_precio, id_artic: { [Op.in]: ids } }, attributes: ['id_artic', 'precios'], raw: true, transaction: t,
+    }) as any[] : [];
+    const mapa = new Map<string, number>(precios.filter(p => Number(p.precios) >= 0.01).map(p => [p.id_artic, Number(p.precios)] as [string, number]));
+
+    const r2 = (n: number) => +n.toFixed(2);
+    const lineas = detalles.map((d: any) => {
+        const cantidad = Number(d.cantidad), anterior = Number(d.precio_unitario), tasa = Number(d.tasa_iva);
+        let estado: 'CAMBIA' | 'IGUAL' | 'OFERTA' | 'SIN_PRECIO';
+        let precio_nuevo = anterior;
+        if (d.id_articulo && ofertas.has(d.id_articulo)) estado = 'OFERTA';
+        else if (!d.id_articulo || !mapa.has(d.id_articulo)) estado = 'SIN_PRECIO';
+        else { precio_nuevo = mapa.get(d.id_articulo)!; estado = Math.abs(precio_nuevo - anterior) < 0.005 ? 'IGUAL' : 'CAMBIA'; }
+        const subtotal = r2(cantidad * precio_nuevo);
+        return {
+            id_detalle_remision: d.id_detalle_remision as string, id_articulo: d.id_articulo as string | null,
+            descripcion: String(d.descripcion_articulo ?? '').trim(), cantidad, precio_anterior: anterior, precio_nuevo, estado,
+            subtotal, importe_iva: r2(subtotal * tasa),
+        };
+    });
+    const subtotal = r2(lineas.reduce((n, l) => n + l.subtotal, 0));
+    const iva = r2(lineas.reduce((n, l) => n + l.importe_iva, 0));
+    return {
+        rem, lista: lista.nombre_lista_precio as string, lineas,
+        totales: { anterior: Number(rem.total_remision), nuevo: r2(subtotal + iva), subtotal, iva },
+    };
+}
+
 export const RemisionService = {
+
+    // Solo calcula: no modifica nada
+    previsualizarCambioLista: async (id_remision: string, id_lista_precio: string) => {
+        const r = await calcularCambioListaRemision(id_remision, id_lista_precio);
+        return { folio: r.rem.folio_remision, lista: r.lista, lineas: r.lineas, totales: r.totales };
+    },
+
+    // Cambia los precios de la remisión, su total y la deuda (CxC) a los de la lista elegida; también los del pedido de origen
+    aplicarCambioLista: async (id_remision: string, id_lista_precio: string, usuario: string) => {
+        const t = await dbLocal.transaction({ isolationLevel: Transaction.ISOLATION_LEVELS.READ_COMMITTED });
+        try {
+            const r = await calcularCambioListaRemision(id_remision, id_lista_precio, t);
+            const cambios = r.lineas.filter(l => l.estado === 'CAMBIA');
+            if (!cambios.length) throw { status: 409, message: 'Ninguna línea cambia de precio con esa lista.' };
+
+            for (const l of r.lineas.filter(x => x.estado === 'CAMBIA')) {
+                await dbLocal.query(
+                    `UPDATE detalle_remision SET precio_unitario = :p, subtotal = :s, importe_iva = :i, "updatedAt" = NOW() WHERE id_detalle_remision = :id`,
+                    { replacements: { p: l.precio_nuevo, s: l.subtotal, i: l.importe_iva, id: l.id_detalle_remision }, transaction: t });
+                if (r.rem.id_pedido_alm && l.id_articulo) {
+                    await dbLocal.query(
+                        `UPDATE detalle_pedido_almacen SET precio_venta = :p
+                         WHERE id_pedido_almacen = :ped AND id_articulo = :art AND es_oferta = false`,
+                        { replacements: { p: l.precio_nuevo, ped: r.rem.id_pedido_alm, art: l.id_articulo }, transaction: t });
+                }
+            }
+            const nota = `Precios cambiados a la lista "${r.lista}" por ${usuario || 'admin'} el ${new Date().toLocaleString('es-MX')}: total ${r.totales.anterior.toFixed(2)} → ${r.totales.nuevo.toFixed(2)}.`;
+            await dbLocal.query(
+                `UPDATE remision SET subtotal_remision = :s, iva_remision = :i, total_remision = :t, notas = CASE WHEN notas IS NULL OR notas = '' THEN :n ELSE notas || E'\n' || :n END, "updatedAt" = NOW()
+                 WHERE id_remision = :id`,
+                { replacements: { s: r.totales.subtotal, i: r.totales.iva, t: r.totales.nuevo, n: nota, id: id_remision }, transaction: t });
+            await dbLocal.query(
+                `UPDATE cuenta_por_cobrar SET monto_total = :t, saldo_pendiente = :t, "updatedAt" = NOW() WHERE id_remision = :id`,
+                { replacements: { t: r.totales.nuevo, id: id_remision }, transaction: t });
+            await t.commit();
+            console.warn(`[Remisión ${r.rem.folio_remision}] ${nota}`);
+            return {
+                folio: r.rem.folio_remision, lista: r.lista, actualizadas: cambios.length,
+                sin_precio: r.lineas.filter(l => l.estado === 'SIN_PRECIO').map(l => l.descripcion),
+                ofertas_omitidas: r.lineas.filter(l => l.estado === 'OFERTA').map(l => l.descripcion),
+                total_anterior: r.totales.anterior, total_nuevo: r.totales.nuevo,
+            };
+        } catch (err) {
+            await t.rollback();
+            throw err;
+        }
+    },
 
     getAll: async () => {
         return await RemisionRepository.getAll();

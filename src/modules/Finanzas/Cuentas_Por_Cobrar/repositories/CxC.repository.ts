@@ -86,7 +86,7 @@ export const CxCRepository = {
 
         const whereClause = conditions.length ? `AND ${conditions.join(' AND ')}` : '';
 
-        const [rows, [{ total, saldo_total, monto_total_suma }]] = await Promise.all([
+        const [rows, [{ total, saldo_total, monto_total_suma, facturado_sin_abarrotes, saldo_facturado_sin_abarrotes, num_facturas_sin_abarrotes }]] = await Promise.all([
             dbLocal.query<{
                 id_cxc: string; estatus_cxc: string; monto_total: number;
                 saldo_pendiente: number; fecha_vencimiento: string; createdAt: string;
@@ -116,10 +116,14 @@ export const CxCRepository = {
                 LIMIT :limit OFFSET :offset
             `, { replacements, type: QueryTypes.SELECT }),
 
-            dbLocal.query<{ total: string; saldo_total: string; monto_total_suma: string }>(`
+            dbLocal.query<{ total: string; saldo_total: string; monto_total_suma: string; facturado_sin_abarrotes: string; saldo_facturado_sin_abarrotes: string; num_facturas_sin_abarrotes: string }>(`
                 SELECT COUNT(*) AS total,
                        COALESCE(SUM(cxc.saldo_pendiente), 0) AS saldo_total,
-                       COALESCE(SUM(cxc.monto_total), 0)     AS monto_total_suma
+                       COALESCE(SUM(cxc.monto_total), 0)     AS monto_total_suma,
+                       -- Facturadas: cuentas que ya tienen factura, sin los clientes tipo abarrotes (mostrador; mismo criterio que esClienteAbarrotes)
+                       COALESCE(SUM(cxc.monto_total) FILTER (WHERE cxc.id_factura IS NOT NULL AND LOWER(COALESCE(ca.nom_corto_cliente_alm, '')) NOT LIKE '%abarrot%'), 0) AS facturado_sin_abarrotes,
+                       COALESCE(SUM(cxc.saldo_pendiente) FILTER (WHERE cxc.id_factura IS NOT NULL AND LOWER(COALESCE(ca.nom_corto_cliente_alm, '')) NOT LIKE '%abarrot%'), 0) AS saldo_facturado_sin_abarrotes,
+                       COUNT(*) FILTER (WHERE cxc.id_factura IS NOT NULL AND LOWER(COALESCE(ca.nom_corto_cliente_alm, '')) NOT LIKE '%abarrot%') AS num_facturas_sin_abarrotes
                 FROM cuenta_por_cobrar cxc
                 JOIN  cliente_almacen   ca  ON ca.id_cliente_alm = cxc.id_cliente_alm
                 LEFT JOIN facturas      f   ON f.id_factura      = cxc.id_factura
@@ -131,7 +135,7 @@ export const CxCRepository = {
         ]);
 
         // Totales de TODO lo filtrado (no solo de la página que se ve)
-        return { rows, total: Number(total), totales: { saldo: Number(saldo_total), monto: Number(monto_total_suma) } };
+        return { rows, total: Number(total), totales: { saldo: Number(saldo_total), monto: Number(monto_total_suma), facturado_sin_abarrotes: Number(facturado_sin_abarrotes), saldo_facturado_sin_abarrotes: Number(saldo_facturado_sin_abarrotes), num_facturas_sin_abarrotes: Number(num_facturas_sin_abarrotes) } };
     },
 
     getByCliente: async (id_cliente_alm: string) => {
@@ -308,11 +312,11 @@ export const CxCRepository = {
     // ── Estado de cuenta completo por cliente ─────────────────────────────────
     getEstadoCuenta: async (id_cliente_alm: string, filtros?: { fecha_inicio?: string; fecha_fin?: string }) => {
         const condFecha = filtros?.fecha_inicio && filtros?.fecha_fin
-            ? `AND cxc."createdAt"::date BETWEEN :fecha_inicio AND :fecha_fin`
+            ? `AND COALESCE(f.fecha_emision, r.fecha_remision, cxc."createdAt")::date BETWEEN :fecha_inicio AND :fecha_fin`
             : filtros?.fecha_inicio
-            ? `AND cxc."createdAt"::date >= :fecha_inicio`
+            ? `AND COALESCE(f.fecha_emision, r.fecha_remision, cxc."createdAt")::date >= :fecha_inicio`
             : filtros?.fecha_fin
-            ? `AND cxc."createdAt"::date <= :fecha_fin`
+            ? `AND COALESCE(f.fecha_emision, r.fecha_remision, cxc."createdAt")::date <= :fecha_fin`
             : '';
 
         const cuentas = await dbLocal.query<{
@@ -323,6 +327,7 @@ export const CxCRepository = {
             fecha_vencimiento: string;
             dias_credito: number;
             dias_vencido: number;
+            es_remision: boolean;
             monto_total: number;
             monto_pagado: number;
             saldo_pendiente: number;
@@ -333,7 +338,8 @@ export const CxCRepository = {
                 cxc.id_cxc,
                 COALESCE(f.folio_factura, r.folio_remision::TEXT)   AS folio_documento,
                 f.uuid_sat,
-                TO_CHAR(cxc."createdAt", 'YYYY-MM-DD')              AS fecha_emision,
+                TO_CHAR(COALESCE(f.fecha_emision, r.fecha_remision, cxc."createdAt"), 'YYYY-MM-DD') AS fecha_emision,
+                (cxc.id_factura IS NULL)                            AS es_remision,
                 TO_CHAR(cxc.fecha_vencimiento, 'YYYY-MM-DD')        AS fecha_vencimiento,
                 cxc.dias_credito,
                 GREATEST(CURRENT_DATE - cxc.fecha_vencimiento, 0)   AS dias_vencido,
@@ -345,9 +351,10 @@ export const CxCRepository = {
                     JSON_AGG(
                         JSON_BUILD_OBJECT(
                             'id_pago_cxc',    p.id_pago_cxc,
+                            'numero_recibo',  p.numero_recibo,
                             'fecha_pago',     TO_CHAR(p.fecha_pago, 'YYYY-MM-DD'),
                             'monto_pago',     p.monto_pago,
-                            'forma_pago',     fp.descripcion,
+                            'forma_pago',     fp.descripcion_forma_de_pago,
                             'referencia',     p.referencia_pago,
                             'estatus_pago',   p.estatus_pago,
                             'notas',          p.notas,
@@ -365,14 +372,14 @@ export const CxCRepository = {
             LEFT JOIN facturas            f   ON f.id_factura    = cxc.id_factura
             LEFT JOIN remision            r   ON r.id_remision   = cxc.id_remision
             LEFT JOIN pago_cxc            p   ON p.id_cxc        = cxc.id_cxc
-                                              AND p.estatus_pago != 'CAN'
-            LEFT JOIN cat_forma_de_pago   fp  ON fp.id_forma_pago = p.id_forma_pago
+                                              AND p.estatus_pago IN ('APL', 'CAP')
+            LEFT JOIN cat_forma_de_pago   fp  ON fp.id_forma_de_pago = p.id_forma_pago
             LEFT JOIN empleado            ec  ON ec.id_empleado   = p.id_empleado_captura
             LEFT JOIN empleado            ea  ON ea.id_empleado   = p.id_empleado_aplica
             LEFT JOIN factura_pago_cfdi   fpc ON fpc.id_pago_cxc  = p.id_pago_cxc
             WHERE cxc.id_cliente_alm = :id_cliente_alm
             ${condFecha}
-            GROUP BY cxc.id_cxc, f.folio_factura, f.uuid_sat, r.folio_remision
+            GROUP BY cxc.id_cxc, f.folio_factura, f.uuid_sat, f.fecha_emision, r.folio_remision, r.fecha_remision
             ORDER BY cxc.fecha_vencimiento ASC
         `, {
             replacements: { id_cliente_alm, ...filtros },
@@ -385,9 +392,43 @@ export const CxCRepository = {
             nom_corto_cliente_alm: string;
             rfc_cliente_alm: string;
             limite_credito_cliente_alm: number;
+            calle_cliente_alm: string | null;
+            num_telefono_cliente_alm: string | null;
+            email_cliente_alm: string | null;
+            plazo_pago_cliente_alm: number | null;
+            nombre_agente: string | null;
         }>(`
-            SELECT razon_social_cliente_alm, nom_corto_cliente_alm, rfc_cliente_alm, limite_credito_cliente_alm
-            FROM cliente_almacen WHERE id_cliente_alm = :id_cliente_alm
+            SELECT ca.razon_social_cliente_alm, ca.nom_corto_cliente_alm, ca.rfc_cliente_alm, ca.limite_credito_cliente_alm,
+                   ca.calle_cliente_alm, ca.num_telefono_cliente_alm, ca.email_cliente_alm, ca.plazo_pago_cliente_alm,
+                   NULLIF(TRIM(CONCAT_WS(' ', e.nombre_empleado, e.ap_pat_empleado)), '') AS nombre_agente
+            FROM cliente_almacen ca
+            LEFT JOIN agente_de_venta a ON a.id_agente = ca.id_agente_cliente_alm
+            LEFT JOIN empleado e        ON e.id_empleado = a.id_empleado
+            WHERE ca.id_cliente_alm = :id_cliente_alm
+        `, { replacements: { id_cliente_alm }, type: QueryTypes.SELECT });
+
+        // Empresa emisora: la que le ha facturado al cliente; si no hay, la principal
+        const [emisor] = await dbLocal.query<{
+            nombre: string; rfc: string | null; calle: string | null; telefono: string | null; correo: string | null;
+        }>(`
+            SELECT COALESCE(NULLIF(TRIM(es.nom_empre_facturacion), ''), es.nom_empre) AS nombre,
+                   es.rfc_empre AS rfc, es.calle_empre AS calle, es.tele_empre AS telefono, es.correo_empre AS correo
+            FROM empresa_sucursal es
+            ORDER BY EXISTS (SELECT 1 FROM facturas f WHERE f.id_empresa_facturas = es.id_empre AND f.id_cliente_alm = :id_cliente_alm) DESC,
+                     es.es_empresa_principal DESC NULLS LAST
+            LIMIT 1
+        `, { replacements: { id_cliente_alm }, type: QueryTypes.SELECT });
+
+        // Dónde puede pagar: banco y cuenta capturados en la empresa (la principal y las que le hayan facturado al cliente)
+        const cuentasPago = await dbLocal.query<{ banco: string | null; titular: string; rfc: string | null; cuenta: string; clabe: string | null }>(`
+            SELECT cb.descrip_banco AS banco, es.nom_empre AS titular, es.rfc_empre AS rfc, TRIM(es.num_cuenta_banco) AS cuenta,
+                   NULLIF(TRIM(to_jsonb(es)->>'clabe_empre'), '') AS clabe
+            FROM empresa_sucursal es
+            LEFT JOIN cat_bancos cb ON cb.id_banco::text = es.id_banco_empresa::text
+            WHERE COALESCE(NULLIF(TRIM(es.num_cuenta_banco), ''), NULLIF(TRIM(to_jsonb(es)->>'clabe_empre'), '')) IS NOT NULL
+              AND (es.es_empresa_principal
+                   OR EXISTS (SELECT 1 FROM facturas f WHERE f.id_empresa_facturas = es.id_empre AND f.id_cliente_alm = :id_cliente_alm))
+            ORDER BY es.es_empresa_principal DESC NULLS LAST, es.nom_empre
         `, { replacements: { id_cliente_alm }, type: QueryTypes.SELECT });
 
         const cuentasFormateadas = cuentas.map(c => ({
@@ -404,6 +445,8 @@ export const CxCRepository = {
         const saldoTotal   = cuentasFormateadas.reduce((s, c) => s + c.saldo_pendiente, 0);
 
         return {
+            emisor: emisor ?? null,
+            cuentas_pago: cuentasPago,
             cliente: {
                 ...clienteData,
                 limite_credito_cliente_alm: Number(clienteData?.limite_credito_cliente_alm ?? 0),

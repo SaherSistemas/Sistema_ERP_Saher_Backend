@@ -8,10 +8,12 @@ router.get('/:id_corte', CorteCajaController.getByID);
 router.get('/', CorteCajaController.getAll);
 
 router.get('/caja/:id_caja', CorteCajaController.getAllByCaja);
+router.get('/resumen/caja/:id_caja', authMiddleware, CorteCajaController.getResumenPorCaja);
 router.get('/empresa/:id_empresa/abiertos', CorteCajaController.getCortesAbiertosporEmpresa);
 
 router.post('/abrir/:id_caja', authMiddleware, CorteCajaController.create);
-router.patch('/cerrar/:id_caja', CorteCajaController.update);
+router.patch('/cerrar/:id_caja', authMiddleware, CorteCajaController.update);
+router.get('/resumen-cierre/:id_corte', authMiddleware, CorteCajaController.getResumenCierre);
 
 router.get('/total/:id_corte', CorteCajaController.getTotalCaja);
 

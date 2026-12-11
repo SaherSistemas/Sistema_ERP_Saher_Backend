@@ -1,9 +1,48 @@
 import fs from 'fs';
 import path from 'path';
 import type { Request, Response } from 'express';
+import type { AuthedRequest } from '../../../../middleware/auth';
 import { RemisionService } from '../services/Remision.service';
 
 export class RemisionController {
+
+    // Cambiar precios de la remisión y su deuda a otra lista: solo administradores (prioridad <= 2)
+    private static adminONo = (req: AuthedRequest, res: Response): boolean => {
+        if (req.user?.prioridad == null || Number(req.user.prioridad) > 2) {
+            res.status(403).json({ message: 'Solo un administrador puede cambiar los precios de una remisión.' });
+            return false;
+        }
+        return true;
+    };
+
+    // GET /finanzas/remisiones/:id_remision/previsualizar-lista-precio?id_lista_precio=...
+    static previsualizarListaPrecio = async (req: AuthedRequest, res: Response) => {
+        try {
+            if (!RemisionController.adminONo(req, res)) return;
+            const id_lista = String(req.query.id_lista_precio || '');
+            if (!id_lista) { res.status(400).json({ message: 'Falta la lista de precios.' }); return; }
+            res.json(await RemisionService.previsualizarCambioLista(req.params.id_remision, id_lista));
+        } catch (error: any) {
+            if (error?.status) { res.status(error.status).json({ message: error.message }); return; }
+            console.error('[previsualizarListaPrecio remisión]', error);
+            res.status(500).json({ message: error?.message ?? 'No se pudo calcular el cambio.' });
+        }
+    };
+
+    // PATCH /finanzas/remisiones/:id_remision/aplicar-lista-precio  body: { id_lista_precio }
+    static aplicarListaPrecio = async (req: AuthedRequest, res: Response) => {
+        try {
+            if (!RemisionController.adminONo(req, res)) return;
+            const id_lista = String(req.body?.id_lista_precio || '');
+            if (!id_lista) { res.status(400).json({ message: 'Falta la lista de precios.' }); return; }
+            res.json(await RemisionService.aplicarCambioLista(req.params.id_remision, id_lista, req.user?.username ?? ''));
+        } catch (error: any) {
+            if (error?.status) { res.status(error.status).json({ message: error.message }); return; }
+            console.error('[aplicarListaPrecio remisión]', error);
+            res.status(500).json({ message: error?.message ?? 'No se pudo cambiar el precio.' });
+        }
+    };
+
 
     static getAll = async (req: Request, res: Response) => {
         try {

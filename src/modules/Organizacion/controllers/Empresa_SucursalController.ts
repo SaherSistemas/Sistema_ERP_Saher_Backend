@@ -1,5 +1,6 @@
 import type { Request, Response } from "express";
 import { Empresa_SucursalService } from "../../../services/Empresa_Sucursal/Empresa_Sucursal.service";
+import { EmpresaClabeRepository } from "../../../repository/Empresa_Sucursal/Empresa_Clabe.repository";
 import { ICrearEmpresaSucursal, IEmpresaSucursal, IUpdateEmpresaSucursal } from "../../../interface/Empresa_Sucursal/Empresa_Sucursal.interface";
 
 export class Empresa_SucursalController {
@@ -58,6 +59,25 @@ export class Empresa_SucursalController {
         }
     }
 
+
+    // GET /:id_empresaSucursal/clabe → { clabe, columnaLista }
+    static getClabe = async (req: Request, res: Response) => {
+        try {
+            res.status(200).json(await EmpresaClabeRepository.leer(req.params.id_empresaSucursal));
+        } catch (error) {
+            console.error(error);
+            res.status(500).json({ message: "Error al leer la CLABE de la empresa." });
+        }
+    }
+    // PUT /:id_empresaSucursal/clabe  { clabe }
+    static guardarClabe = async (req: Request, res: Response) => {
+        try {
+            res.status(200).json({ clabe: await EmpresaClabeRepository.guardar(req.params.id_empresaSucursal, req.body?.clabe) });
+        } catch (error: any) {
+            if (!error?.status) console.error(error);
+            res.status(error?.status ?? 500).json({ message: error?.message ?? "No se pudo guardar la CLABE." });
+        }
+    }
 
     static cambiarStatus = async (req: Request, res: Response) => {
 

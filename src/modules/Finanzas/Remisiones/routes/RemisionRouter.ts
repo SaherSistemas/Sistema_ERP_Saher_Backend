@@ -16,6 +16,8 @@ router.get('/pedido/:id_pedido_alm/vista-previa', authMiddleware, RemisionContro
 // PDF de una remisión — debe ir ANTES del wildcard /:id_remision
 // (con ?id_lista_precio=… solo para administradores; por eso lleva authMiddleware, que llena req.user)
 router.get('/:id_remision/pdf', authMiddleware, RemisionController.getPDF);
+router.get('/:id_remision/previsualizar-lista-precio', authMiddleware, RemisionController.previsualizarListaPrecio);
+router.patch('/:id_remision/aplicar-lista-precio', authMiddleware, RemisionController.aplicarListaPrecio);
 
 // Obtener detalle completo de una remisión
 router.get('/:id_remision', RemisionController.getByIdConDetalles);

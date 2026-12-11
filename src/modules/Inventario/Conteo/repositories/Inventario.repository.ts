@@ -205,6 +205,7 @@ export const InventarioRepository = {
         tipo?: TipoInventario;
         fecha_inicio?: string;
         fecha_fin?: string;
+        solo_practica?: boolean;   // solo los de práctica (solo seguimiento): los que el POS puede crear y contar
     }) => {
         const where: any = { id_empresa_sucursal };
         if (params.status) where.status = params.status;
@@ -217,6 +218,13 @@ export const InventarioRepository = {
                 fin.setHours(23, 59, 59, 999);
                 where.createdAt[Op.lte] = fin;
             }
+        }
+        if (params.solo_practica) {
+            const todos = await Inventario.findAll({ where, order: [['createdAt', 'DESC']] });
+            return todos.filter((i) => esSoloSeguimiento(i as any)).map((i) => {
+                const { filtro, ...resto } = i.toJSON() as any;
+                return resto;
+            });
         }
         return Inventario.findAll({
             where,

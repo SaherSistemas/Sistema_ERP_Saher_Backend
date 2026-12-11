@@ -1,4 +1,4 @@
-import { Op, Transaction, where as sqlWhere, fn as sqlFn, col as sqlCol } from 'sequelize';
+import { Op, QueryTypes, Transaction, where as sqlWhere, fn as sqlFn, col as sqlCol } from 'sequelize';
 import { v4 as uuidv4 } from 'uuid';
 import Detalle_Pedido_Almacen_Chequeo, {
     EstadoAsignacionDetalle
@@ -90,12 +90,19 @@ export const Detalle_Pedido_Almacen_ChequeoRepository = {
                     });
                 }
             } else {
-                // Sin lotes → una fila con cant_pedida como target
+                // Sin lotes → una fila con lo pedido menos lo que ya se negó (si ya se negó todo no hay nada que checar;
+                // antes se checaba la cantidad completa y la "diferencia" se negaba por segunda vez)
+                const [negado] = await Detalle_Pedido_Almacen.sequelize!.query<{ n: string }>(
+                    `SELECT COALESCE(SUM(cantidad_negada), 0) AS n FROM detalle_pedido_negado
+                     WHERE id_detalle_pedido_almacen = :id AND recuperado = false`,
+                    { replacements: { id: detalle.id_detalle_pedido_almacen }, type: QueryTypes.SELECT, transaction: t });
+                const porChecar = Number(detalle.cant_pedida) - Number(negado?.n || 0);
+                if (porChecar <= 0) continue;
                 payload.push({
                     id_detalle_chequeo: uuidv4(),
                     id_detalle_pedido_almacen: detalle.id_detalle_pedido_almacen,
                     id_detalle_pedido_almacen_lote: null,
-                    cant_surtida_lote: detalle.cant_pedida,
+                    cant_surtida_lote: porChecar,
                     id_empleado,
                     estado: 'ASIGNADO',
                     fecha_asignado: ahora,

@@ -19,6 +19,8 @@ import Stock_Ubicacion_Lote from "../../modules/Inventario/Stock/model/Stock_Ubi
 import { EmpleadoService } from "../../modules/RRHH/services/Empleados.service";
 import { Transaction } from "sequelize";
 import { MovimientoCajaService } from "../Caja/Movimiento_Caja.service";
+import { idsDeServicios } from "../../utils/servicios";
+import { Kardex_Movimiento_ArticuloRepository } from "../../modules/Almacen/Kardex/repositories/Kardex_Movimiento_Articulo.repository";
 import { MonederoService } from "../Clientes/Monedero/Monedero.service";
 import { MetodoPagoService } from "../Caja/Metodo_de_Pago.service";
 import { IDetalleVentaInput } from "../../interface/Venta/Detalle_Venta.interface";
@@ -53,6 +55,14 @@ export const VentaService = {
   },
 
   create: async (data: IVentaInput) => {
+    // Una venta CONFIRMADA debe traer pagos que cubran el total. Sin esto se guardaban ventas "pagadas" sin ningún pago
+    // (no entraba dinero al corte ni a los reportes) cuando el punto de venta no lograba identificar el método de pago.
+    if (data.status_venta === 'CONFIRMADA' && Number(data.total_venta) > 0) {
+      const pagado = (data.venta_pago ?? []).reduce((s, p) => s + Number(p.monto || 0), 0);
+      if (pagado + 0.009 < Number(data.total_venta)) {
+        throw new Error(`La venta no tiene pagos que cubran el total (total ${Number(data.total_venta).toFixed(2)}, pagos ${pagado.toFixed(2)}). No se registró.`);
+      }
+    }
     const t = await dbLocal.transaction();
     try {
 
@@ -90,6 +100,17 @@ export const VentaService = {
         t,
         tempToDetalle
       );
+
+      // Kardex: una salida VENTA por cada lote usado (misma transacción que el descuento de stock)
+      await Kardex_Movimiento_ArticuloRepository.registrarSalidaPorVentaMostrador({
+        id_venta,
+        id_empresa: data.id_empre,
+        id_empleado: idEmpleadoUUID,
+        lineas: (data.detalle_venta ?? []).flatMap((d: any) =>
+          (d.lote_usado ?? []).map((lu: any) => ({ id_articulo: d.id_artic, id_lote: lu.id_lote_sucursal, cantidad: Number(lu.cantidad_utilizada) }))
+        ),
+        t,
+      });
 
       // Actualizar header de venta con totales calculados
       await venta.update(
@@ -276,10 +297,13 @@ export const VentaService = {
     id_venta,
     motivo,
     id_empleado,
+    devolucion,
   }: {
     id_venta: string,
     motivo: string,
-    id_empleado: string
+    id_empleado: string,
+    // Devolución de una venta de un corte YA cerrado: el efectivo sale del corte abierto de hoy
+    devolucion?: { id_corte_actual: string; id_caja_actual: string; id_solicitud: string; efectivo: number }
   }) => {
     const t = await dbLocal.transaction();
     try {
@@ -299,15 +323,22 @@ export const VentaService = {
 
       if (venta.id_corte) {
         const corte = await CorteCaja.findByPk(venta.id_corte, { transaction: t });
-        if (corte && corte.status_corte === false) {
+        if (devolucion && corte && corte.status_corte !== false) {
+          const err = new Error('Esa venta es de un corte abierto: cancélala desde Listado Ventas');
+          (err as any).status = 409;
+          throw err;
+        }
+        if (!devolucion && corte && corte.status_corte === false) {
           const err = new Error('No puedes cancelar una venta de un corte cerrado');
           (err as any).status = 409;
           throw err;
         }
       }
 
+      const lineasKardex: { id_articulo: string; id_lote: string; cantidad: number }[] = [];
       for (const det of venta.detalle_venta) {
         for (const lu of det.lote_usado) {
+          if (Number(lu.cantidad_utilizada) > 0) lineasKardex.push({ id_articulo: (det as any).id_artic, id_lote: lu.id_lote_sucursal, cantidad: Number(lu.cantidad_utilizada) });
           // Devolver stock a stock_ubicacion_lote (primer registro disponible del lote)
           const stockRows = await Stock_Ubicacion_Lote.findAll({
             where: { id_lote: lu.id_lote_sucursal },
@@ -336,7 +367,34 @@ export const VentaService = {
         }
       }
 
-      if (venta.status_venta === 'CONFIRMADA') {
+      // Kardex: la mercancía regresa al stock, y una ENTRADA compensa la salida de la venta
+      await Kardex_Movimiento_ArticuloRepository.registrarEntradaPorCancelacionVentaMostrador({
+        id_venta: venta.id_venta,
+        id_empresa: venta.id_empre,
+        id_empleado: (venta as any).id_empleado ?? id_empleado,
+        lineas: lineasKardex,
+        t,
+      });
+
+      if (devolucion && venta.status_venta === 'CONFIRMADA') {
+        // Todo se devuelve en efectivo (aunque se pagó con tarjeta); sale del corte abierto, el cerrado no se toca
+        if (devolucion.efectivo > 0) {
+          const idEfectivo = await MetodoPagoService.getIdByClave('EFECTIVO');
+          await MovimientoCajaService.createMovimientoCaja(
+            {
+              id_caja: devolucion.id_caja_actual,
+              id_corte: devolucion.id_corte_actual,
+              tipo_movimiento: "RETIRO",
+              concepto_movimiento: "DEVOLUCION DE VENTA",
+              id_metodo_pago: idEfectivo,
+              monto_movimiento: devolucion.efectivo,
+              referencia: `DEVOLUCION VENTA: ${venta.id_venta}`,
+              id_empleado,
+            },
+            { transaction: t }
+          );
+        }
+      } else if (venta.status_venta === 'CONFIRMADA') {
         for (const p of venta.venta_pago) {
           await MovimientoCajaService.createMovimientoCaja(
             {
@@ -357,12 +415,19 @@ export const VentaService = {
 
       await venta.update(
         {
-          status_venta: 'CANCELADA',
+          status_venta: devolucion ? 'DEVUELTA' : 'CANCELADA',
           motivo_cancelacion: motivo,
           fecha_cancelacion: new Date(),
         },
         { transaction: t }
       );
+
+      if (devolucion) {
+        await dbLocal.query(
+          `UPDATE solicitud_autorizacion SET estatus = 'USA', "updatedAt" = now() WHERE id_solicitud_autorizacion = :id`,
+          { replacements: { id: devolucion.id_solicitud }, transaction: t }
+        );
+      }
 
       await t.commit();
 
@@ -392,6 +457,8 @@ async function procesarInventarioVenta(
   tempToDetalle: Map<string, any>
 ): Promise<TotalesCheckout> {
   const idsArticulos = detalles.map((d) => d.id_artic as string);
+  // Servicios (consulta, inyección…): se cobran pero no llevan lote, stock ni kardex
+  const serviciosSet = await idsDeServicios(idsArticulos, t);
 
   // Fetch IVA y ofertas en paralelo (una query cada uno, fuera del loop)
   const [ivaMap, ofertaMap] = await Promise.all([
@@ -470,6 +537,8 @@ async function procesarInventarioVenta(
         id_articulo,
       });
     }
+
+    if (serviciosSet.has(String(colsDetalle.id_artic))) continue;   // servicio: sin lotes ni stock
 
     if (!lote_usado || lote_usado.length === 0) {
       throw new Error(`Faltan lotes usados para el artículo ${colsDetalle.id_artic}.`);
@@ -567,6 +636,11 @@ async function registrarPagosVenta(id_venta: string, pagos: any[], t: Transactio
         id_venta,
         id_metodo_pago: p.id_metodo_pago,
         monto: p.monto,
+        autorizacion_terminal: p.autorizacion_terminal ?? null,
+        referencia_terminal: p.referencia_terminal ?? null,
+        ultimos4_tarjeta: p.ultimos4_tarjeta ?? null,
+        marca_tarjeta: p.marca_tarjeta ?? null,
+        modo_terminal: p.modo_terminal ?? null,
       },
       { transaction: t }
     );

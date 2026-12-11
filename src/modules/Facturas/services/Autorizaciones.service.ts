@@ -139,6 +139,23 @@ export const AutorizacionesService = {
         return plano(solicitud);
     },
 
+    // Devolución de una venta del mostrador (corte ya cerrado): queda PENDIENTE y se avisa a los administradores
+    crearDevolucion: async (p: { folio: string; datos: Record<string, any>; user?: JwtPayloadCustom; id_empleado?: string | null }) => {
+        const solicitud = await Solicitud_Autorizacion.create({
+            tipo: 'DEVOLUCION',
+            estatus: 'PEN',
+            id_pedido_alm: null,
+            cod_pedido: p.folio,
+            id_cliente_alm: null,
+            cliente_nombre: null,
+            datos: p.datos,
+            solicita_nombre: nombreDe(p.user) || null,
+            id_empleado_solicita: p.id_empleado || null,
+        } as any);
+        io.to(SALA_ADMINS_AUTORIZACION).emit('autorizacion_nueva', plano(solicitud));
+        return plano(solicitud);
+    },
+
     listarPendientes: async () => {
         const desde = new Date(Date.now() - HORAS_PENDIENTE * 3600 * 1000);
         const filas = await Solicitud_Autorizacion.findAll({
@@ -206,7 +223,7 @@ export const AutorizacionesService = {
 
         // Cambio de precio autorizado: se actualiza precio_venta de esas líneas (solo antes de facturar).
         // La remisión/CxC se crean después, al facturar, con estos precios.
-        if (autoriza) {
+        if (autoriza && s.tipo !== 'DEVOLUCION' && s.id_pedido_alm) {
             const pedido = await Pedido_Almacen.findByPk(s.id_pedido_alm, {
                 attributes: ['id_pedido_alm', 'status_pedido_alm', 'fecha_facturado_pedido_alm'],
             }) as any;

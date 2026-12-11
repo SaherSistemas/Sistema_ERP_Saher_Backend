@@ -25,6 +25,7 @@ import Proveedor from '../../../Compras/Proveedores/model/Proveedor';
 import { NegadosVigentesService } from '../../../Almacen/Tablero/services/NegadosVigentes.service';
 import { DiasInventarioService } from '../../../Almacen/Tablero/services/DiasInventario.service';
 import { patronBusqueda } from '../../../../utils/busqueda';
+import { esServicioArticulo, sqlEsServicio } from '../../../../utils/servicios';
 import { Parametros_CompraRepository } from '../../../Compras/Ordenes-Compra/repositories/Parametros_Compra.repository';
 
 
@@ -51,6 +52,46 @@ export const ArticuloRepository = {
             attributes: ['id_artic', 'cod_int_artic', 'cod_barr_artic', 'des_artic', 'des_gener_artic'],
             limit: 20
         });
+    },
+    // Buscador del punto de venta: artículos por nombre / genérico / código de barras / código interno, con lo que HAY en la sucursal.
+    // Existencia disponible = stock real por ubicación (stock_ubicacion_lote) menos lo apartado para pedidos, solo de lotes NO vencidos.
+    // (No se usa cantidad_entrada_lote: es lo que entró al lote, no lo que queda.)
+    buscarConExistencia: async (query: string, id_empresa: string) => {
+        const patron = patronBusqueda(query);
+        return await dbLocal.query<{
+            id_artic: string; cod_int_artic: number; cod_barr_artic: string | null; des_artic: string; des_gener_artic: string | null;
+            disponible: number; apartada: number; vencida: number; proxima_caducidad: string | null; es_servicio: boolean; precio: string | null;
+        }>(`
+            WITH lotes AS (
+                SELECT s.id_articulo,
+                       GREATEST(s.cantidad - COALESCE(s.cantidad_apartada, 0), 0) AS libre,
+                       COALESCE(s.cantidad_apartada, 0)                             AS apartada,
+                       (l.fecha_venci_lote_sucursal IS NOT NULL AND l.fecha_venci_lote_sucursal < CURRENT_DATE) AS vencido,
+                       l.fecha_venci_lote_sucursal AS caduca
+                FROM stock_ubicacion_lote s
+                JOIN lote_articulo_sucursal l ON l.id_lote_sucursal = s.id_lote
+                WHERE s.id_empresa_sucursal = :id_empresa AND s.cantidad > 0
+            )
+            SELECT a.id_artic, a.cod_int_artic, NULLIF(TRIM(a.cod_barr_artic), '') AS cod_barr_artic, TRIM(a.des_artic) AS des_artic,
+                   NULLIF(TRIM(a.des_gener_artic), '') AS des_gener_artic,
+                   COALESCE(SUM(x.libre)    FILTER (WHERE NOT x.vencido), 0)::int AS disponible,
+                   COALESCE(SUM(x.apartada) FILTER (WHERE NOT x.vencido), 0)::int AS apartada,
+                   COALESCE(SUM(x.libre)    FILTER (WHERE x.vencido), 0)::int     AS vencida,
+                   MIN(x.caduca) FILTER (WHERE NOT x.vencido AND x.libre > 0)::text AS proxima_caducidad,
+                   (${sqlEsServicio('a')}) AS es_servicio,
+                   MAX(dlp.precios) AS precio
+            FROM articulo a
+            LEFT JOIN lotes x ON x.id_articulo = a.id_artic
+            LEFT JOIN empresa_sucursal emp ON emp.id_empre = :id_empresa
+            LEFT JOIN detalle_lista_precio dlp ON dlp.id_artic = a.id_artic AND dlp.id_lista_precio = emp.id_listapreciodefault
+            WHERE a.des_artic ILIKE :patron
+               OR a.des_gener_artic ILIKE :patron
+               OR CAST(a.cod_barr_artic AS TEXT) ILIKE :patron
+               OR CAST(a.cod_int_artic AS TEXT) ILIKE :patron
+            GROUP BY a.id_artic, a.cod_int_artic, a.cod_barr_artic, a.des_artic, a.des_gener_artic
+            ORDER BY ((COALESCE(SUM(x.libre) FILTER (WHERE NOT x.vencido), 0) > 0) OR (${sqlEsServicio('a')})) DESC, a.des_artic
+            LIMIT 30
+        `, { type: QueryTypes.SELECT, replacements: { id_empresa, patron } });
     },
     // Muchos códigos de barras del catálogo quedaron con espacios de relleno a la derecha
     // (viene de la migración, la columna es varchar(15) pero el dato real trae menos dígitos
@@ -157,7 +198,9 @@ export const ArticuloRepository = {
 
         const empresa = await Empresa_SucursalRepository.getByIDLista(id_empresa);
         const Lista_precio_empresa = empresa?.id_listapreciodefault ?? null;
-        const lote_articulo = await LotesArticuloSucursalRepository.getLotesPorCodigoBarra(cod_barr_artic, id_empresa);
+        const es_servicio = esServicioArticulo(articulo);
+        // Un servicio no tiene lotes: no se buscan
+        const lote_articulo = es_servicio ? [] : await LotesArticuloSucursalRepository.getLotesPorCodigoBarra(cod_barr_artic, id_empresa);
         const detallePrecio = await DetalleListaPrecio.findOne({
             where: {
                 id_artic: articulo.id_artic,
@@ -170,6 +213,7 @@ export const ArticuloRepository = {
             id_artic: articulo.id_artic,
             cod_barr_artic: articulo.cod_barr_artic,
             lote_articulo,
+            es_servicio,
             cantidad,
             descripcion: articulo.des_artic,
             precio_unitario,
@@ -366,11 +410,36 @@ export const ArticuloRepository = {
 
         // Nombre del proveedor que negó originalmente (viene de la compra_proveedor ligada);
         // null si es un renglón suelto sin compra asociada.
+        // Factura(s) de esa compra que traen el artículo (factura_negado). Si ninguna lo trae, el proveedor ni lo facturó/surtió:
+        // en ese caso se mandan todas las facturas de la compra aparte (facturas_compra_negado) para consulta.
+        const idsNeg = rows.map((r: any) => r.id_detcompneg).filter(Boolean);
+        const facturaPorNegado = new Map<string, string>();
+        const facturasCompraPorNegado = new Map<string, string>();
+        if (idsNeg.length) {
+            const filasFact: any[] = await (Articulo as any).sequelize.query(`
+                SELECT n.id_detcompneg,
+                       STRING_AGG(DISTINCT f.folio_factura_proveedor, ', ') FILTER (WHERE d.id_factura_proveedor_detalle IS NOT NULL) AS folios,
+                       STRING_AGG(DISTINCT f.folio_factura_proveedor, ', ') AS folios_compra
+                FROM detalle_compra_negados n
+                JOIN factura_compra_proveedor f ON f.id_compra_prove_factura = n.idcompr_detcompneg
+                LEFT JOIN detalle_factura_compra_proveedor d
+                       ON d.id_factura_compra_proveedor = f.id_factura_proveedor AND d.id_artic = n.idarticulo_detcompneg
+                WHERE n.id_detcompneg IN (:ids)
+                GROUP BY n.id_detcompneg`,
+                { replacements: { ids: idsNeg }, type: QueryTypes.SELECT });
+            for (const f of filasFact) {
+                if (f.folios) facturaPorNegado.set(f.id_detcompneg, f.folios);
+                if (f.folios_compra) facturasCompraPorNegado.set(f.id_detcompneg, f.folios_compra);
+            }
+        }
+
         const rowsConProveedor = rows.map((r: any) => {
             const plain = r.get({ plain: true });
             return {
                 ...plain,
                 proveedor_negado: plain.compra?.proveedor?.nomcort_prove?.trim() ?? null,
+                factura_negado: facturaPorNegado.get(plain.id_detcompneg) ?? null,
+                facturas_compra_negado: facturasCompraPorNegado.get(plain.id_detcompneg) ?? null,
                 agente_negado: null,
             };
         });
@@ -398,11 +467,29 @@ export const ArticuloRepository = {
                     WHEN 'CADUCADO'           THEN 'Caducado / próximo a vencer'
                     WHEN 'DIFERENCIA_CHEQUEO' THEN 'Diferencia en chequeo'
                     WHEN 'NO_SURTIDO'         THEN 'No se surtió completo'
-                    ELSE dpn.motivo END, ', ') AS motivos_negado
+                    ELSE dpn.motivo END, ', ') AS motivos_negado,
+                -- Detalle: en qué pedidos (y a qué cliente/agente) se negó, para que Compras vea quién lo está esperando
+                COALESCE(json_agg(json_build_object(
+                    'pedido',   pa.cod_int_pedido_alm,
+                    'cliente',  COALESCE(NULLIF(TRIM(ca.nom_corto_cliente_alm), ''), TRIM(ca.razon_social_cliente_alm)),
+                    'agente',   TRIM(CONCAT(e.nombre_empleado, ' ', e.ap_pat_empleado)),
+                    'cantidad', dpn.cantidad_negada,
+                    'motivo',   CASE dpn.motivo
+                        WHEN 'SIN_EXISTENCIA'     THEN 'Sin existencia'
+                        WHEN 'NO_ENCONTRADO'      THEN 'No encontrado en ubicación'
+                        WHEN 'INSUFICIENTE'       THEN 'Cantidad insuficiente en físico'
+                        WHEN 'DAÑADO'             THEN 'Artículo dañado'
+                        WHEN 'CADUCADO'           THEN 'Caducado / próximo a vencer'
+                        WHEN 'DIFERENCIA_CHEQUEO' THEN 'Diferencia en chequeo'
+                        WHEN 'NO_SURTIDO'         THEN 'No se surtió completo'
+                        ELSE dpn.motivo END,
+                    'fecha',    dpn.fecha
+                ) ORDER BY dpn.fecha DESC), '[]'::json) AS pedidos_negados
             FROM detalle_pedido_negado dpn
             INNER JOIN detalle_pedido_almacen dpa ON dpa.id_detalle_pedido_almacen = dpn.id_detalle_pedido_almacen
             INNER JOIN articulo a ON a.id_artic = dpa.id_articulo
             LEFT JOIN pedido_almacen pa ON pa.id_pedido_alm = dpa.id_pedido_almacen
+            LEFT JOIN cliente_almacen ca ON ca.id_cliente_alm = pa.id_cliente_pedido_alm
             LEFT JOIN agente_de_venta av ON av.id_agente = pa.id_agente_pedido_alm
             LEFT JOIN empleado e ON e.id_empleado = av.id_empleado
             WHERE dpn.recuperado = false
@@ -431,6 +518,7 @@ export const ArticuloRepository = {
             proveedor_negado: null,
             // Agente(s) de venta cuyo pedido se quedó sin surtir por falta de existencia.
             agente_negado: r.agentes_negado ?? null,
+            pedidos_negados: r.pedidos_negados ?? [],
             _fromAgent: true,
         }));
 
@@ -453,9 +541,9 @@ export const ArticuloRepository = {
             });
             if (foundByCodInt) return foundByCodInt;
         }
-        return await Articulo.findOne({
-            where: { cod_barr_artic: id }
-        });
+        // Código de barras: la mayoría (6,411 de 6,502) está guardada con espacios de relleno a la derecha, así que la igualdad
+        // exacta no los encuentra. getByCodigoBarras compara recortando, quita el prefijo del lector y tolera el 0 inicial.
+        return await ArticuloRepository.getByCodigoBarras(id);
     },
 
     ultimoId: async () => {

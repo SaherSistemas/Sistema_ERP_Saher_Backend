@@ -17,6 +17,8 @@ router.get('/sucursales-reabasto', Pedido_AlmacenController.sucursalesReabasto)
 router.post('/calcular-reabasto', Pedido_AlmacenController.calcularReabasto)
 router.post('/calcular-sobreexistencia', Pedido_AlmacenController.calcularSobreexistencia)
 router.post('/crear-reabasto', Pedido_AlmacenController.crearReabasto)
+router.get('/pedidos-recomendados', Pedido_AlmacenController.getPedidosRecomendados)
+router.post('/crear-pedido-recomendado', Pedido_AlmacenController.crearPedidoRecomendado)
 router.post('/asignar_pedido_surtidor', Pedido_AlmacenController.asignarPedidoSurtidor)
 
 router.get('/:id_pedido_alm/detalle_asignado', Pedido_AlmacenController.getDetallesAsignado);
@@ -43,6 +45,10 @@ router.get('/lista-gestion', Pedido_AlmacenController.getListaGestion);
 router.get('/articulos-buscar', Pedido_AlmacenController.buscarArticulosParaPedidos);
 router.get('/pedidos-de-articulo', Pedido_AlmacenController.getPedidosDeArticulo);
 router.get('/resumen-gestion', Pedido_AlmacenController.getResumenGestion);
+router.get('/analisis-juntar', Pedido_AlmacenController.getAnalisisJuntar);
+router.post('/surtir-juntos', Pedido_AlmacenController.surtirJuntos);
+router.get('/acumulables', Pedido_AlmacenController.getAcumulables);
+router.post('/acumular', Pedido_AlmacenController.acumularPedidos);
 router.post('/ordenar-por-horario', Pedido_AlmacenController.ordenarPorHorario);
 router.get('/:id_pedido_alm/estado-surtido', Pedido_AlmacenController.getEstadoSurtido);
 router.get('/:id_pedido_alm/hoja-surtido', Pedido_AlmacenController.getHojaSurtido);
@@ -56,6 +62,7 @@ router.get('/:id_pedido_alm/lotes-disponibles/:id_detalle', Pedido_AlmacenContro
 router.post('/:id_pedido_alm/negar-diferencias-chequeo', Pedido_AlmacenController.negarDiferenciasChequeo);
 router.patch('/lote/:id_detalle_pedido_almacen_lote/cambiar', Pedido_AlmacenController.cambiarLoteDetalle);
 router.patch('/lote/:id_detalle_pedido_almacen_lote/cantidad', Pedido_AlmacenController.cambiarCantidadLoteDetalle);
+router.post('/detalle/:id_detalle_pedido_almacen/reiniciar-chequeo', Pedido_AlmacenController.reiniciarChequeoDetalle);
 router.post('/detalle/:id_detalle_pedido_almacen/asignar-lote', Pedido_AlmacenController.asignarLoteFaltante);
 router.patch('/lote/:id_detalle_pedido_almacen_lote/lote-factura', Pedido_AlmacenController.fijarLoteFactura);
 router.get('/:id_pedido_alm/cambios-precio-chequeo', Pedido_AlmacenController.getCambiosPrecioChequeo);

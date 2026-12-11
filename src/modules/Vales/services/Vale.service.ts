@@ -83,6 +83,18 @@ const totalValeSql = (alias: string) =>
             LEFT JOIN tipo_iva tv ON tv.id_iva = av.tipo_de_iva
            WHERE dv.id_pedido_almacen = ${alias}.id_pedido_alm)
       END)`;
+// Cantidad que se le COBRA al empleado por renglón/lote: lo chequeado; si el renglón no tiene ningún chequeo (vales viejos
+// o entregados sin pasar por chequeo) se toma lo que salió del almacén (lotes surtidos, que es lo que descontó la existencia).
+// Antes solo contaba el chequeo: esos vales salían en $0.00, se quedaban en PF y la consolidación los ignoraba sin facturarlos.
+// Se usa como tabla derivada: columnas id_detalle_pedido_almacen, id_detalle_pedido_almacen_lote y cantidad.
+const CANTIDAD_COBRABLE_VALE = `(
+    SELECT c.id_detalle_pedido_almacen, c.id_detalle_pedido_almacen_lote, c.cant_chequeada AS cantidad
+      FROM detalle_pedido_almacen_chequeo c
+    UNION ALL
+    SELECT l.id_detalle_pedido_almacen, l.id_detalle_pedido_almacen_lote, l.cantidad AS cantidad
+      FROM detalle_pedido_almacen_lote l
+     WHERE NOT EXISTS (SELECT 1 FROM detalle_pedido_almacen_chequeo c2 WHERE c2.id_detalle_pedido_almacen = l.id_detalle_pedido_almacen)
+)`;
 // Cuentan para el límite de la quincena todos los vales que llegaron a existir, estén cobrados o no
 const STATUS_NO_CUENTAN = `('EC', 'CO', 'NE', 'CN')`;
 // Vale pagado por el empleado al momento: no cuenta para el límite de la quincena ni para su deuda
@@ -336,18 +348,18 @@ export const ValeService = {
                 e.ap_pat_empleado,
                 pa."createdAt",
                 pa.comentario_vale,
-                COALESCE(SUM(ROUND(dpac.cant_chequeada * dpa.precio_venta, 2)), 0) AS subtotal_vale,
-                COALESCE(SUM(ROUND(dpac.cant_chequeada * dpa.precio_venta * COALESCE(CAST(ti.porcentaje_iva AS NUMERIC), 0), 2)), 0) AS iva_vale,
+                COALESCE(SUM(ROUND(dpac.cantidad * dpa.precio_venta, 2)), 0) AS subtotal_vale,
+                COALESCE(SUM(ROUND(dpac.cantidad * dpa.precio_venta * COALESCE(CAST(ti.porcentaje_iva AS NUMERIC), 0), 2)), 0) AS iva_vale,
                 -- Total a descontar al empleado = subtotal + IVA (lo mismo que lleva la factura)
                 COALESCE(SUM(
-                    ROUND(dpac.cant_chequeada * dpa.precio_venta, 2)
-                    + ROUND(dpac.cant_chequeada * dpa.precio_venta * COALESCE(CAST(ti.porcentaje_iva AS NUMERIC), 0), 2)
+                    ROUND(dpac.cantidad * dpa.precio_venta, 2)
+                    + ROUND(dpac.cantidad * dpa.precio_venta * COALESCE(CAST(ti.porcentaje_iva AS NUMERIC), 0), 2)
                 ), 0) AS total_vale
             FROM pedido_almacen pa
             JOIN empleado       e   ON e.id_empleado   = pa.id_empleado_vale
             JOIN empresa_sucursal es ON es.id_empre    = :id_empresa
             LEFT JOIN detalle_pedido_almacen dpa        ON dpa.id_pedido_almacen = pa.id_pedido_alm
-            LEFT JOIN detalle_pedido_almacen_chequeo dpac ON dpac.id_detalle_pedido_almacen = dpa.id_detalle_pedido_almacen
+            LEFT JOIN ${CANTIDAD_COBRABLE_VALE} dpac ON dpac.id_detalle_pedido_almacen = dpa.id_detalle_pedido_almacen
             LEFT JOIN articulo  ar  ON ar.id_artic     = dpa.id_articulo
             LEFT JOIN tipo_iva  ti  ON ti.id_iva       = ar.tipo_de_iva
             WHERE pa.origen_pedido = 'VALE'
@@ -692,11 +704,11 @@ export const ValeService = {
                 ti.tipo_factor,
                 COALESCE(las.numero_lote_sucursal,   dpal.lote_factura_numero) AS lote,
                 COALESCE(las.fecha_venci_lote_sucursal::text, dpal.lote_factura_fecha::text) AS fecha_venci,
-                dpac.cant_chequeada                  AS cant_lote
+                dpac.cantidad                        AS cant_lote
             FROM pedido_almacen pa
             JOIN detalle_pedido_almacen dpa
                 ON dpa.id_pedido_almacen = pa.id_pedido_alm
-            JOIN detalle_pedido_almacen_chequeo dpac
+            JOIN ${CANTIDAD_COBRABLE_VALE} dpac
                 ON dpac.id_detalle_pedido_almacen = dpa.id_detalle_pedido_almacen
             JOIN articulo a   ON a.id_artic   = dpa.id_articulo
             JOIN unidadmedida um ON um.id_medida = a.unidmedi_artic

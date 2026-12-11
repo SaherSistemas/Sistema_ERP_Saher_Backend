@@ -1,3 +1,6 @@
+import { AnalisisJuntarService } from '../services/AnalisisJuntar.service';
+import { AcumularPedidosService } from '../services/AcumularPedidos.service';
+import { PedidosRecomendadosService } from '../services/PedidosRecomendados.service';
 import type { Request, Response } from 'express';
 import { Pedido_AlmacenService, _generarTraspasoCheckeado } from '../services/Pedido_Almacen.service';
 import { ActualizarDetallesPedidoRequest } from '../interface/Pedido_Almacen';
@@ -11,6 +14,15 @@ import Autorizacion_Credito from '../../../Facturas/model/Autorizacion_Credito.m
 import { Pedido_AlmacenRepository } from '../repositories/Pedido_Almacen.repository';
 import { CalculoNecesariosService } from '../services/CalculoNecesarios.service';
 import { ReabastoSucursalService } from '../services/ReabastoSucursal.service';
+
+// Juntar, acumular y pedidos recomendados: solo administradores (prioridad <= 2), igual que en el resto del sistema
+const soloAdmin = (req: AuthedRequest, res: Response): boolean => {
+  if (req.user?.prioridad == null || Number(req.user.prioridad) > 2) {
+    res.status(403).json({ message: 'Solo un administrador puede hacer esto.' });
+    return false;
+  }
+  return true;
+};
 
 export class Pedido_AlmacenController {
   /*CHECARRR */
@@ -94,6 +106,18 @@ export class Pedido_AlmacenController {
     } catch (error: any) {
       console.error('[cambiarCantidadLoteDetalle]', error);
       res.status(400).json({ message: error?.message ?? 'No se pudo cambiar la cantidad.' });
+    }
+  };
+
+  // POST /almacen/pedido/detalle/:id_detalle_pedido_almacen/reiniciar-chequeo
+  static reiniciarChequeoDetalle = async (req: AuthedRequest, res: Response) => {
+    try {
+      const r = await Pedido_AlmacenService.reiniciarChequeoDetalle(req.params.id_detalle_pedido_almacen);
+      console.warn(`[reiniciarChequeoDetalle] Pedido ${r.cod_pedido}: ${r.anterior} → 0 chequeadas por ${req.user?.username}`);
+      res.status(200).json(r);
+    } catch (error: any) {
+      console.error('[reiniciarChequeoDetalle]', error);
+      res.status(400).json({ message: error?.message ?? 'No se pudo reiniciar el chequeo.' });
     }
   };
 
@@ -184,6 +208,36 @@ export class Pedido_AlmacenController {
       if (error?.status) { res.status(error.status).json({ message: error.message, mensaje: error.message }); return; }
       console.error('[crearReabasto]', error);
       res.status(500).json({ message: error?.message ?? 'No se pudo crear el pedido de reabasto.' });
+    }
+  };
+
+  // GET /almacen/pedido/pedidos-recomendados?dias=14 — lo negado a las empresas propias que conviene volver a pedir (solo consulta)
+  static getPedidosRecomendados = async (req: AuthedRequest, res: Response) => {
+    try {
+      if (!soloAdmin(req, res)) return;
+      const id_empresa = String(req.user?.id_empresa || '').trim();
+      if (!id_empresa) { res.status(400).json({ message: 'No se pudo identificar la empresa del usuario.' }); return; }
+      res.json(await PedidosRecomendadosService.listar(id_empresa, Number(req.query.dias) || undefined));
+    } catch (error: any) {
+      if (error?.status) { res.status(error.status).json({ message: error.message }); return; }
+      console.error('[getPedidosRecomendados]', error);
+      res.status(500).json({ message: error?.message ?? 'No se pudieron calcular los pedidos recomendados.' });
+    }
+  };
+
+  // POST /almacen/pedido/crear-pedido-recomendado  body: { id_cliente_alm, lineas: [{ id_articulo, cantidad }] }
+  static crearPedidoRecomendado = async (req: AuthedRequest, res: Response) => {
+    try {
+      if (!soloAdmin(req, res)) return;
+      const id_empresa = String(req.user?.id_empresa || '').trim();
+      if (!id_empresa) { res.status(400).json({ message: 'No se pudo identificar la empresa del usuario.' }); return; }
+      const b = req.body ?? {};
+      const r = await PedidosRecomendadosService.crear(id_empresa, { id_cliente_alm: String(b.id_cliente_alm || ''), lineas: Array.isArray(b.lineas) ? b.lineas : [] });
+      res.status(201).json(r);
+    } catch (error: any) {
+      if (error?.status) { res.status(error.status).json({ message: error.message }); return; }
+      console.error('[crearPedidoRecomendado]', error);
+      res.status(500).json({ message: error?.message ?? 'No se pudo crear el pedido.' });
     }
   };
 
@@ -779,6 +833,53 @@ export class Pedido_AlmacenController {
     }
   };
 
+  // GET /pedido/analisis-juntar — qué pedidos capturados conviene surtir juntos (solo consulta)
+  static getAnalisisJuntar = async (req: AuthedRequest, res: Response) => {
+    try {
+      if (!soloAdmin(req, res)) return;
+      res.json(await AnalisisJuntarService.analizar());
+    } catch (error: any) {
+      console.error(error);
+      res.status(500).json({ mensaje: error.message || 'Error al revisar los pedidos.' });
+    }
+  };
+
+  // POST /pedido/surtir-juntos  { ids: [...], cod_interno }
+  static surtirJuntos = async (req: AuthedRequest, res: Response) => {
+    try {
+      if (!soloAdmin(req, res)) return;
+      const { ids, cod_interno } = req.body as { ids?: string[]; cod_interno?: number };
+      if (!cod_interno) { res.status(400).json({ message: 'cod_interno requerido' }); return; }
+      res.json(await AnalisisJuntarService.surtirJuntos(ids ?? [], Number(cod_interno), req.user?.id_empresa));
+    } catch (error: any) {
+      console.error(error);
+      res.status(error?.status ?? 500).json({ message: error?.message ?? 'No se pudo surtir juntos.' });
+    }
+  };
+
+  // GET /pedido/acumulables — clientes con varios pedidos capturados
+  static getAcumulables = async (req: AuthedRequest, res: Response) => {
+    try {
+      if (!soloAdmin(req, res)) return;
+      res.json(await AcumularPedidosService.listar());
+    } catch (error: any) {
+      console.error(error);
+      res.status(500).json({ message: error?.message ?? 'Error al revisar los pedidos.' });
+    }
+  };
+
+  // POST /pedido/acumular  { ids: [...] }
+  static acumularPedidos = async (req: AuthedRequest, res: Response) => {
+    try {
+      if (!soloAdmin(req, res)) return;
+      const { ids } = req.body as { ids?: string[] };
+      res.json(await AcumularPedidosService.acumular(ids ?? [], req.user?.username));
+    } catch (error: any) {
+      console.error(error);
+      res.status(error?.status ?? 500).json({ message: error?.message ?? 'No se pudo acumular.' });
+    }
+  };
+
   // GET /pedido/articulos-buscar?q= — PROVISIONAL: artículos que coinciden (para elegir uno)
   static buscarArticulosParaPedidos = async (req: Request, res: Response) => {
     try {
@@ -920,7 +1021,8 @@ export class Pedido_AlmacenController {
       const resultado = await Pedido_AlmacenService.cambiarStatus(id_pedido_alm, nuevo_status);
       res.json(resultado);
     } catch (error: any) {
-      res.status(500).json({ message: error.message });
+      // Las reglas (400/404/409) llegan con su status; antes todo salía como 500
+      res.status(Number(error?.status) || 500).json({ message: error.message });
     }
   };
 

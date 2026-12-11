@@ -14,11 +14,12 @@ import { RUTA_PDFS } from '../helpers/pdf.helper';
 import { ImpresoraRepository } from '../../Impresiones/repositories/ImpresoraRepository';
 import { TrabajoImpresionRepository } from '../../Impresiones/repositories/TrabajoImpresionRepository';
 import { detectarPublicoGeneral } from '../helpers/factura.helper';
+import { EnvioCorreoFacturaService } from './EnvioCorreoFactura.service';
 
 const POLL_MS = 3000;
 const PROCESADOS = new Set<string>();
 
-async function getDomicilio(calle: string | null, id_colonia: string | null): Promise<string> {
+export async function getDomicilio(calle: string | null, id_colonia: string | null): Promise<string> {
     const partes: string[] = [];
     if (calle) partes.push(calle);
     if (id_colonia) {
@@ -322,6 +323,9 @@ async function procesarXml(xmlPath: string) {
             console.warn(`[XmlWatcher] No se pudo crear trabajo de impresión: ${impErr.message}`);
         }
     }
+
+    // Correo al cliente con el XML y el PDF. Sin await: no debe retrasar ni tumbar el procesamiento (el servicio no lanza errores).
+    void EnvioCorreoFacturaService.enviar(factura.id_factura);
 }
 
 

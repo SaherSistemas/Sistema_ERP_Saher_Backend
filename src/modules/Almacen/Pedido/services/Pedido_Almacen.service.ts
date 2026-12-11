@@ -596,6 +596,98 @@ async function sincronizarChequeoConLineas(id_detalle_pedido_almacen: string, t:
   }
 }
 
+// Cuerpo de Pedido_AlmacenService.cambiarStatus (ver las reglas allá). Todo recibe la transacción `t`.
+async function cambiarStatusEnTransaccion(id_pedido_alm: string, nuevo_status: string, t: Transaction) {
+  // El pedido queda bloqueado hasta el commit: nadie lo factura ni lo cambia a la vez
+  const pedido = await Pedido_Almacen.findByPk(id_pedido_alm, { transaction: t, lock: t.LOCK.UPDATE });
+  if (!pedido) throw { status: 404, message: 'Pedido no encontrado' };
+  const status_anterior = pedido.status_pedido_alm;
+
+  if (status_anterior === nuevo_status) {
+    return { ok: true, status_anterior, nuevo_status, limpieza: 'ninguna', piezas_liberadas: 0 };
+  }
+
+  // Ya salió del almacén: el stock está descontado y no se regresa desde aquí
+  if (['FA', 'EN', 'PF'].includes(status_anterior) || (pedido as any).fecha_facturado_pedido_alm) {
+    throw {
+      status: 409,
+      message: `El pedido ya salió del almacén (status ${status_anterior}) y su existencia ya se descontó, así que no se puede regresar de status. ` +
+        (pedido.origen_pedido === 'VALE'
+          ? 'Para revertirlo cancela el vale.'
+          : 'Para revertirlo cancela la factura (la mercancía regresa al cancelar).'),
+    };
+  }
+
+  const idsDetalles = await Detalle_Pedido_Almacen.findAll({
+    where: { id_pedido_almacen: id_pedido_alm },
+    attributes: ['id_detalle_pedido_almacen'],
+    raw: true,
+    transaction: t,
+  });
+  const ids = idsDetalles.map((d: any) => d.id_detalle_pedido_almacen);
+
+  if (['EC', 'CO', 'CA', 'SU', 'NE', 'CN'].includes(nuevo_status)) {
+    // Revertir a capturado/re-surtir, o negar/cancelar definitivamente: en ambos casos
+    // hay que liberar el stock apartado y borrar el trabajo de surtido y chequeo.
+    let piezas_liberadas = 0;
+    if (ids.length) {
+      // Lo surtido de un pedido aún sin facturar está apartado en stock_ubicacion_lote: se libera junto con los lotes.
+      if (['SU', 'CH', 'EM'].includes(status_anterior)) {
+        const lotes = await Detalle_Pedido_Almacen_LoteModel.findAll({
+          where: { id_detalle_pedido_almacen: { [Op.in]: ids } }, transaction: t,
+        });
+        const porLote = new Map<string, number>();
+        for (const l of lotes) porLote.set(l.id_lote_sucursal, (porLote.get(l.id_lote_sucursal) ?? 0) + (Number(l.cantidad) || 0));
+        for (const [id_lote, cant] of porLote) {
+          let por = cant;
+          const filas = await Stock_Ubicacion_Lote.findAll({
+            where: { id_lote, cantidad_apartada: { [Op.gt]: 0 } },
+            order: [['cantidad_apartada', 'DESC']],
+            transaction: t, lock: t.LOCK.UPDATE,
+          });
+          for (const f of filas) {
+            if (por <= 0) break;
+            const ap = Number(f.cantidad_apartada) || 0;
+            const liberar = Math.min(ap, por);
+            await f.update({ cantidad_apartada: ap - liberar }, { transaction: t });
+            por -= liberar;
+            piezas_liberadas += liberar;
+          }
+        }
+      }
+      await Detalle_Pedido_Almacen_ChequeoModel.destroy({ where: { id_detalle_pedido_almacen: { [Op.in]: ids } }, transaction: t });
+      await Detalle_Pedido_Almacen_LoteModel.destroy({ where: { id_detalle_pedido_almacen: { [Op.in]: ids } }, transaction: t });
+      await Detalle_Pedido_Almacen_AsignacionModel.destroy({ where: { id_detalle_pedido_almacen: { [Op.in]: ids } }, transaction: t });
+    }
+    // Al reiniciar surtido (CA/SU) se resetean los tiempos; al negar/cancelar se conservan como bitácora.
+    const updatePayload: any = { status_pedido_alm: nuevo_status };
+    if (['EC', 'CO', 'CA', 'SU'].includes(nuevo_status)) {
+      updatePayload.inicio_surtido = null;
+      updatePayload.fin_surtido = null;
+    }
+    await (pedido as any).update(updatePayload, { transaction: t });
+    // Regresarlo a Capturado cuenta como una nueva captura
+    if (nuevo_status === 'CA') await Pedido_AlmacenRepository.registrarCaptura(id_pedido_alm, t);
+    return { ok: true, status_anterior, nuevo_status, limpieza: 'lotes+asignaciones+chequeos', piezas_liberadas };
+  }
+
+  if (nuevo_status === 'CH') {
+    // Revertir chequeo: borrar solo registros de chequeo; lotes surtidos se conservan
+    if (ids.length) {
+      await Detalle_Pedido_Almacen_ChequeoModel.destroy({ where: { id_detalle_pedido_almacen: { [Op.in]: ids } }, transaction: t });
+    }
+    // fin_surtido must be non-null for pedidosPorChecar query to return this pedido
+    const updatePayload: any = { status_pedido_alm: nuevo_status };
+    if (!(pedido as any).fin_surtido) updatePayload.fin_surtido = new Date();
+    await (pedido as any).update(updatePayload, { transaction: t });
+    return { ok: true, status_anterior, nuevo_status, limpieza: 'chequeos' };
+  }
+
+  // EM
+  await pedido.update({ status_pedido_alm: nuevo_status }, { transaction: t });
+  return { ok: true, status_anterior, nuevo_status, limpieza: 'ninguna' };
+}
+
 export const Pedido_AlmacenService = {
   /**CHEQUEO */
 
@@ -1968,6 +2060,48 @@ export const Pedido_AlmacenService = {
     return { cod_pedido: info.cod_int_pedido_alm, quitado: false, numero_lote: numero };
   },
 
+  // Regresa a 0 lo chequeado de un renglón para que se vuelva a checar (el chequeador conserva su asignación)
+  reiniciarChequeoDetalle: async (id_detalle_pedido_almacen: string) => {
+    const t = await dbLocal.transaction({ isolationLevel: Transaction.ISOLATION_LEVELS.READ_COMMITTED });
+    try {
+      const [info] = await dbLocal.query<any>(`
+        SELECT pa.cod_int_pedido_alm, pa.status_pedido_alm, pa.fecha_facturado_pedido_alm
+        FROM detalle_pedido_almacen dpa
+        JOIN pedido_almacen pa ON pa.id_pedido_alm = dpa.id_pedido_almacen
+        WHERE dpa.id_detalle_pedido_almacen = :id
+        FOR UPDATE OF pa`,
+        { replacements: { id: id_detalle_pedido_almacen }, type: QueryTypes.SELECT, transaction: t });
+      if (!info) throw new Error('No se encontró el renglón del pedido.');
+      if (info.fecha_facturado_pedido_alm || !['SU', 'CH'].includes(info.status_pedido_alm)) {
+        throw new Error('Solo se puede reiniciar el chequeo antes de empacar o facturar el pedido.');
+      }
+
+      const [filas] = await dbLocal.query(`
+        WITH previas AS (
+          SELECT id_detalle_chequeo, COALESCE(cant_chequeada, 0) AS cant
+          FROM detalle_pedido_almacen_chequeo
+          WHERE id_detalle_pedido_almacen = :id AND estado <> 'CANCELADO' AND COALESCE(cant_chequeada, 0) > 0
+          FOR UPDATE
+        )
+        UPDATE detalle_pedido_almacen_chequeo c
+        SET cant_chequeada = 0, estado = 'ASIGNADO', inicio = NULL, fin = NULL
+        FROM previas p
+        WHERE c.id_detalle_chequeo = p.id_detalle_chequeo
+        RETURNING p.cant`,
+        { replacements: { id: id_detalle_pedido_almacen }, transaction: t });
+      if (!filas.length) throw new Error('Este artículo no tiene piezas chequeadas.');
+
+      await t.commit();
+      return {
+        cod_pedido: info.cod_int_pedido_alm as string,
+        anterior: (filas as any[]).reduce((n, f) => n + Number(f.cant || 0), 0),
+      };
+    } catch (error) {
+      await t.rollback();
+      throw error;
+    }
+  },
+
   negarDiferenciasChequeo: async (id_pedido_alm: string) => {
     const filasIncompletas = await Detalle_Pedido_Almacen_ChequeoRepository.getIncompletasPorPedido(id_pedido_alm);
 
@@ -1976,6 +2110,7 @@ export const Pedido_AlmacenService = {
     const t = await dbLocal.transaction({ isolationLevel: Transaction.ISOLATION_LEVELS.READ_COMMITTED });
     try {
       let negados = 0;
+      const cubierto = new Map<string, number>();   // por renglón: lo que aún falta por negar (pedido - ya negado)
       for (const fila of filasIncompletas as any[]) {
         const cantSurtida = Number(fila.cant_surtida_lote) || 0;
         const cantChecada = Number(fila.cant_chequeada) || 0;
@@ -2010,9 +2145,24 @@ export const Pedido_AlmacenService = {
           }
         }
 
+        // No negar dos veces lo mismo: si el surtidor ya negó piezas de este renglón (sin existencia, etc.), solo se niega
+        // lo que falte hasta completar lo pedido. Antes un renglón negado "sin existencia" se negaba otra vez al cerrar el chequeo.
+        if (!cubierto.has(fila.id_detalle_pedido_almacen)) {
+          const [r] = await dbLocal.query<{ pedida: string; negada: string }>(
+            `SELECT d.cant_pedida AS pedida,
+                    COALESCE((SELECT SUM(n.cantidad_negada) FROM detalle_pedido_negado n
+                              WHERE n.id_detalle_pedido_almacen = d.id_detalle_pedido_almacen AND n.recuperado = false), 0) AS negada
+             FROM detalle_pedido_almacen d WHERE d.id_detalle_pedido_almacen = :id`,
+            { replacements: { id: fila.id_detalle_pedido_almacen }, type: QueryTypes.SELECT, transaction: t });
+          cubierto.set(fila.id_detalle_pedido_almacen, Math.max(0, Number(r?.pedida || 0) - Number(r?.negada || 0)));
+        }
+        const porNegar = Math.min(diferencia, cubierto.get(fila.id_detalle_pedido_almacen) || 0);
+        if (porNegar <= 0) continue;
+        cubierto.set(fila.id_detalle_pedido_almacen, (cubierto.get(fila.id_detalle_pedido_almacen) || 0) - porNegar);
+
         await Detalle_Pedido_NegadoRepository.create({
           id_detalle_pedido_almacen: fila.id_detalle_pedido_almacen,
-          cantidad_negada: diferencia,
+          cantidad_negada: porNegar,
           motivo: 'DIFERENCIA_CHEQUEO',
         }, t);
         negados++;
@@ -2544,7 +2694,7 @@ export const Pedido_AlmacenService = {
   },
 
   // Asignar un pedido específico a un surtidor por código interno
-  asignarSurtidorPorCodigo: async (id_pedido_alm: string, cod_interno: number, id_empresa: string) => {
+  asignarSurtidorPorCodigo: async (id_pedido_alm: string, cod_interno: number, id_empresa: string, grupo: string[] = []) => {
     const empleado = await Empleado.findOne({ where: { idinterno_empleado: cod_interno } });
     if (!empleado) throw { status: 404, message: `No se encontró empleado con código interno ${cod_interno}.` };
 
@@ -2571,7 +2721,7 @@ export const Pedido_AlmacenService = {
       }
     }
 
-    // Verificar que no tenga ya un pedido en surtido
+    // Verificar que no tenga ya un pedido en surtido (en "Surtir juntos", los del mismo grupo no cuentan)
     const [pedidoEnCurso] = await dbLocal.query<{ cod_int_pedido_alm: string }>(`
       SELECT pa.cod_int_pedido_alm
       FROM pedido_almacen pa
@@ -2580,8 +2730,9 @@ export const Pedido_AlmacenService = {
       WHERE dpa.id_usuario = :id_empleado
         AND pa.status_pedido_alm = 'SU'
         AND pa.fin_surtido IS NULL
+        ${grupo.length ? 'AND pa.id_pedido_alm NOT IN (:grupo)' : ''}
       LIMIT 1
-    `, { replacements: { id_empleado: empleado.id_empleado }, type: QueryTypes.SELECT });
+    `, { replacements: { id_empleado: empleado.id_empleado, grupo }, type: QueryTypes.SELECT });
 
     if (pedidoEnCurso) {
       throw { status: 409, message: `${empleado.nombre_empleado} ${empleado.ap_pat_empleado} ya está surtiendo el pedido ${pedidoEnCurso.cod_int_pedido_alm}. Debe finalizarlo primero.` };
@@ -2814,80 +2965,36 @@ export const Pedido_AlmacenService = {
   //   CA/SU → elimina lotes + asignaciones + chequeos + resetea fechas surtido
   //   CH    → elimina solo chequeos (lotes se conservan, se re-asigna chequeo)
   //   otros → solo cambia el campo
+  //
+  // Reglas que protegen la existencia (todo corre en UNA transacción: o se aplica completo o no se toca nada):
+  //   · FA / EN / PF no se pueden poner a mano: son el resultado de facturar o entregar el vale, que son los que
+  //     descuentan el stock y escriben el kardex. Ponerlos a mano dejaba el pedido "salido" sin descontar nada.
+  //   · Un pedido que ya salió del almacén (facturado, entregado o pendiente de facturar) no se puede regresar:
+  //     el stock ya se descontó y aquí se borrarían sus lotes/chequeos, que son lo único que permite devolver la
+  //     mercancía al cancelar. Para revertirlo se cancela la factura o el vale.
   cambiarStatus: async (id_pedido_alm: string, nuevo_status: string) => {
     const STATUSES_VALIDOS = ['EC', 'CO', 'CA', 'SU', 'CH', 'EM', 'FA', 'EN', 'NE', 'CN'];
     if (!STATUSES_VALIDOS.includes(nuevo_status)) {
       throw { status: 400, message: `Status inválido: ${nuevo_status}. Válidos: ${STATUSES_VALIDOS.join(', ')}` };
     }
-
-    const pedido = await Pedido_Almacen.findByPk(id_pedido_alm);
-    if (!pedido) throw { status: 404, message: 'Pedido no encontrado' };
-    const status_anterior = pedido.status_pedido_alm;
-
-    const idsDetalles = await Detalle_Pedido_Almacen.findAll({
-      where: { id_pedido_almacen: id_pedido_alm },
-      attributes: ['id_detalle_pedido_almacen'],
-      raw: true,
-    });
-    const ids = idsDetalles.map((d: any) => d.id_detalle_pedido_almacen);
-
-    if (['EC', 'CO', 'CA', 'SU', 'NE', 'CN'].includes(nuevo_status)) {
-      // Revertir a capturado/re-surtir, o negar/cancelar definitivamente: en ambos casos
-      // hay que liberar el stock apartado y borrar el trabajo de surtido y chequeo.
-      let piezas_liberadas = 0;
-      if (ids.length) {
-        // Lo surtido de un pedido aún sin facturar está apartado en stock_ubicacion_lote: se libera junto con los lotes.
-        // (Si ya se facturó, el stock se descontó y no hay nada apartado que devolver.)
-        if (['SU', 'CH', 'EM'].includes(status_anterior) && !(pedido as any).fecha_facturado_pedido_alm) {
-          const lotes = await Detalle_Pedido_Almacen_LoteModel.findAll({ where: { id_detalle_pedido_almacen: { [Op.in]: ids } } });
-          const porLote = new Map<string, number>();
-          for (const l of lotes) porLote.set(l.id_lote_sucursal, (porLote.get(l.id_lote_sucursal) ?? 0) + (Number(l.cantidad) || 0));
-          for (const [id_lote, cant] of porLote) {
-            let por = cant;
-            const filas = await Stock_Ubicacion_Lote.findAll({
-              where: { id_lote, cantidad_apartada: { [Op.gt]: 0 } },
-              order: [['cantidad_apartada', 'DESC']],
-            });
-            for (const f of filas) {
-              if (por <= 0) break;
-              const ap = Number(f.cantidad_apartada) || 0;
-              const liberar = Math.min(ap, por);
-              await f.update({ cantidad_apartada: ap - liberar });
-              por -= liberar;
-              piezas_liberadas += liberar;
-            }
-          }
-        }
-        await Detalle_Pedido_Almacen_ChequeoModel.destroy({ where: { id_detalle_pedido_almacen: { [Op.in]: ids } } });
-        await Detalle_Pedido_Almacen_LoteModel.destroy({ where: { id_detalle_pedido_almacen: { [Op.in]: ids } } });
-        await Detalle_Pedido_Almacen_AsignacionModel.destroy({ where: { id_detalle_pedido_almacen: { [Op.in]: ids } } });
-      }
-      // Al reiniciar surtido (CA/SU) se resetean los tiempos; al negar/cancelar se conservan como bitácora.
-      const updatePayload: any = { status_pedido_alm: nuevo_status };
-      if (['EC', 'CO', 'CA', 'SU'].includes(nuevo_status)) {
-        updatePayload.inicio_surtido = null;
-        updatePayload.fin_surtido = null;
-      }
-      await (pedido as any).update(updatePayload);
-      // Regresarlo a Capturado cuenta como una nueva captura
-      if (nuevo_status === 'CA') await Pedido_AlmacenRepository.registrarCaptura(id_pedido_alm);
-      return { ok: true, status_anterior, nuevo_status, limpieza: 'lotes+asignaciones+chequeos', piezas_liberadas };
+    if (['FA', 'EN'].includes(nuevo_status)) {
+      throw {
+        status: 400,
+        message: nuevo_status === 'FA'
+          ? 'No se puede marcar un pedido como Facturado a mano: se factura desde Chequeo/Facturar, que es lo que descuenta la existencia.'
+          : 'No se puede marcar un pedido como Entregado a mano: un vale se entrega con "Entregar vale", que es lo que descuenta la existencia.',
+      };
     }
 
-    if (nuevo_status === 'CH') {
-      // Revertir chequeo: borrar solo registros de chequeo; lotes surtidos se conservan
-      if (ids.length) {
-        await Detalle_Pedido_Almacen_ChequeoModel.destroy({ where: { id_detalle_pedido_almacen: { [Op.in]: ids } } });
-      }
-      // fin_surtido must be non-null for pedidosPorChecar query to return this pedido
-      const updatePayload: any = { status_pedido_alm: nuevo_status };
-      if (!(pedido as any).fin_surtido) updatePayload.fin_surtido = new Date();
-      await (pedido as any).update(updatePayload);
-      return { ok: true, status_anterior, nuevo_status, limpieza: 'chequeos' };
+    const t = await dbLocal.transaction();
+    try {
+      const resultado = await cambiarStatusEnTransaccion(id_pedido_alm, nuevo_status, t);
+      await t.commit();
+      return resultado;
+    } catch (err) {
+      await t.rollback();
+      throw err;
     }
-
-    await pedido.update({ status_pedido_alm: nuevo_status });
-    return { ok: true, status_anterior, nuevo_status, limpieza: 'ninguna' };
   },
 
   // ══════════════════════════════════════════════════════════════════════

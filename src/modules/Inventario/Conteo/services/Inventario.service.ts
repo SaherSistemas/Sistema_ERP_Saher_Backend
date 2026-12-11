@@ -1,7 +1,7 @@
 import { Op, QueryTypes } from 'sequelize';
 import { dbLocal } from '../../../../config/db';
 import { InventarioRepository } from '../repositories/Inventario.repository';
-import { TipoInventario, StatusInventario } from '../model/Inventario';
+import { TipoInventario, StatusInventario, TIPOS_CON_OPCION_APLICAR } from '../model/Inventario';
 import Stock_Ubicacion_Lote from '../../Stock/model/Stock_Ubicacion_Lote';
 import Detalle_Inventario from '../model/Detalle_Inventario';
 import Inventario from '../model/Inventario';
@@ -44,6 +44,7 @@ export const InventarioService = {
         tipo?: TipoInventario;
         fecha_inicio?: string;
         fecha_fin?: string;
+        solo_practica?: boolean;
     }) => InventarioRepository.getLista(id_empresa_sucursal, params),
 
     getById: (id_inventario: string) => InventarioRepository.getById(id_inventario),
@@ -445,8 +446,11 @@ export const InventarioService = {
             pasillo?: string; id_ubicacion_sucursal?: string; ids_ubicaciones?: string[]; etiqueta?: string; id_articulo?: string; id_articulos?: string[]; incluir_otras_ubicaciones?: boolean;
             // Por movimiento: cuántos de los que más / menos se mueven y de cuántos días atrás. Varios lotes: mínimo de lotes con existencia
             top_mas?: number; top_menos?: number; dias?: number; min_lotes?: number;
-            // Por movimiento / varios lotes: si los cambios del conteo se van a aplicar al stock (por defecto no: solo seguimiento)
+            // De verdad (true) o de práctica (false): si el conteo se podrá aplicar al stock. Por movimiento / varios lotes: por defecto no.
+            // Los demás tipos: por defecto sí.
             aplicar_cambios?: boolean;
+            // Por categoría: se toman los artículos de esa categoría que tienen existencia
+            id_categoria?: string; categoria?: string;
         };
         creado_por?: string;
         notas?: string;
@@ -454,8 +458,22 @@ export const InventarioService = {
         // Por movimiento y varios lotes: los artículos se eligen ahora y se guardan en el filtro (el inventario queda con esos artículos)
         let filtro: any = data.filtro ?? {};
         let notas = data.notas;
-        const aplicar_cambios = filtro.aplicar_cambios === true;
-        const sufijo = aplicar_cambios ? '' : ' · solo seguimiento';
+        const tieneOpcionAplicar = TIPOS_CON_OPCION_APLICAR.includes(data.tipo_inventario);
+        const aplicar_cambios = tieneOpcionAplicar ? filtro.aplicar_cambios === true : filtro.aplicar_cambios !== false;
+        const sufijo = aplicar_cambios ? '' : ' · de práctica (solo seguimiento)';
+
+        // Por categoría: los artículos de la categoría con existencia en la sucursal se guardan en el filtro (queda como "por artículo")
+        if (data.tipo_inventario === 'ARTICULO' && filtro.id_categoria && !filtro.id_articulos?.length) {
+            const filas = await dbLocal.query<{ id_articulo: string }>(
+                `SELECT DISTINCT s.id_articulo
+                 FROM stock_ubicacion_lote s JOIN articulo a ON a.id_artic = s.id_articulo
+                 WHERE s.id_empresa_sucursal = :emp AND s.cantidad > 0 AND a.id_categoria = :cat`,
+                { type: QueryTypes.SELECT, replacements: { emp: data.id_empresa_sucursal, cat: filtro.id_categoria } }
+            );
+            if (!filas.length) throw new Error('No hay artículos con existencia en esa categoría.');
+            filtro = { ...filtro, id_articulos: filas.map((f) => f.id_articulo) };
+            notas = notas ?? `Por categoría${filtro.categoria ? ` — ${filtro.categoria}` : ''} — ${filas.length} artículo(s)${sufijo}`;
+        }
         if (data.tipo_inventario === 'ROTACION') {
             const mas = Math.min(500, Math.max(0, Math.floor(Number(filtro.top_mas) || 0)));
             const menos = Math.min(500, Math.max(0, Math.floor(Number(filtro.top_menos) || 0)));
@@ -475,6 +493,9 @@ export const InventarioService = {
             if (!filas.length) throw new Error(`No hay artículos con existencia en ${minLotes} lotes o más.`);
             filtro = { min_lotes: minLotes, id_articulos: filas.map(f => f.id_articulo as string), aplicar_cambios };
             notas = notas ?? `Artículos con ${minLotes} lotes o más — ${filas.length} artículo(s)${sufijo}`;
+        } else {
+            filtro = { ...filtro, aplicar_cambios };
+            if (!aplicar_cambios && !notas) notas = `Inventario de práctica`;
         }
 
         return dbLocal.transaction(async (tx) => {
@@ -505,6 +526,7 @@ export const InventarioService = {
     crearRandom: async (data: {
         id_empresa_sucursal: string;
         cantidad: number;
+        aplicar_cambios?: boolean;
         creado_por?: string;
         notas?: string;
     }) => {
@@ -530,9 +552,9 @@ export const InventarioService = {
         return InventarioService.crear({
             id_empresa_sucursal: data.id_empresa_sucursal,
             tipo_inventario:     'ARTICULO',
-            filtro:              { id_articulos: seleccionados },
+            filtro:              { id_articulos: seleccionados, aplicar_cambios: data.aplicar_cambios !== false },
             creado_por:          data.creado_por,
-            notas:               data.notas ?? `Inventario aleatorio — ${seleccionados.length} artículo(s)`,
+            notas:               data.notas ?? `Inventario aleatorio — ${seleccionados.length} artículo(s)${data.aplicar_cambios === false ? ' · de práctica (solo seguimiento)' : ''}`,
         });
     },
 

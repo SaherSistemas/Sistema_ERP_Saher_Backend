@@ -416,6 +416,25 @@ export const FacturacionRepository = {
         });
     },
 
+    // Factura y proveedor con los que entró un lote (hoja de traspaso con otro lote)
+    getProveedorDeLote: async (id_articulo: string, lote: string, id_empresa: string) => {
+        const [fila] = await dbLocal.query<{ folio_factura_proveedor: string | null; nom_proveedor: string | null }>(`
+            SELECT fcp.folio_factura_proveedor, pr.nomcort_prove AS nom_proveedor
+            FROM lote_articulo_sucursal las
+            LEFT JOIN lotes_recibidos_compra        lrc  ON lrc.id_loterecibido                = las.id_loterecibido_lote_sucursal
+            LEFT JOIN detalle_compra_recibido       dcr  ON dcr.id_detcomprec                  = lrc.id_detallecompr_recibido
+            LEFT JOIN detalle_factura_compra_proveedor dfcp ON dfcp.id_factura_proveedor_detalle = dcr.id_detalle_factura_compra_proveedor
+            LEFT JOIN factura_compra_proveedor      fcp  ON fcp.id_factura_proveedor           = dfcp.id_factura_compra_proveedor
+            LEFT JOIN compra_proveedor              cp   ON cp.id_comp                         = fcp.id_compra_prove_factura
+            LEFT JOIN proveedor                     pr   ON pr.id_prove                        = cp.idprove_comp
+            WHERE las.id_artic = :id_articulo AND las.id_empre = :id_empresa
+              AND UPPER(TRIM(las.numero_lote_sucursal)) = UPPER(TRIM(:lote))
+            ORDER BY (fcp.folio_factura_proveedor IS NULL)
+            LIMIT 1
+        `, { replacements: { id_articulo, lote, id_empresa }, type: QueryTypes.SELECT });
+        return fila ?? null;
+    },
+
     getSiguienteFolio: async (): Promise<number> => {
         const rows = await dbLocal.query<{ siguiente_folio: number }>(
             `SELECT COALESCE(MAX(NULLIF(regexp_replace(f.folio_factura, '[^0-9]', '', 'g'), '')::INTEGER), 0) + 1 AS siguiente_folio FROM facturas f`,

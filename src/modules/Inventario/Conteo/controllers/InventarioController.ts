@@ -8,8 +8,8 @@ export const InventarioController = {
     getLista: async (req: AuthedRequest, res: Response) => {
         try {
             const id_empresa = req.user.id_empresa;
-            const { status, tipo, fecha_inicio, fecha_fin } = req.query as Record<string, string>;
-            const data = await InventarioService.getLista(id_empresa, { status: status as any, tipo: tipo as any, fecha_inicio, fecha_fin });
+            const { status, tipo, fecha_inicio, fecha_fin, solo_practica } = req.query as Record<string, string>;
+            const data = await InventarioService.getLista(id_empresa, { status: status as any, tipo: tipo as any, fecha_inicio, fecha_fin, solo_practica: solo_practica === '1' || solo_practica === 'true' });
             res.json(data);
         } catch (e: any) {
             res.status(500).json({ mensaje: e.message });
@@ -122,13 +122,14 @@ export const InventarioController = {
 
     crearRandom: async (req: AuthedRequest, res: Response) => {
         try {
-            const { cantidad, notas } = req.body;
+            const { cantidad, notas, aplicar_cambios } = req.body;
             if (!cantidad || isNaN(Number(cantidad))) {
                 res.status(400).json({ mensaje: 'cantidad requerida (número)' }); return;
             }
             const data = await InventarioService.crearRandom({
                 id_empresa_sucursal: req.user.id_empresa,
                 cantidad:            Number(cantidad),
+                aplicar_cambios:     aplicar_cambios === false ? false : undefined,
                 creado_por:          req.user.id_referencia_persona,
                 notas,
             });

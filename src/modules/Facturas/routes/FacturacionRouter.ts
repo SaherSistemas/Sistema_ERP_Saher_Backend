@@ -8,6 +8,12 @@ const router = Router();
 // POST /api/facturas/reintentar/:id_factura
 router.post('/reintentar/:id_factura', authMiddleware, FacturacionController.reintentarTimbrado);
 
+// Reenviar por correo el XML y el PDF de una factura timbrada / ver sus envíos
+// POST /api/facturas/:id_factura/enviar-correo   ·   GET /api/facturas/:id_factura/envios-correo
+router.post('/enviar-correo-varias', authMiddleware, FacturacionController.enviarCorreoVarias);
+router.post('/:id_factura/enviar-correo', authMiddleware, FacturacionController.enviarCorreo);
+router.get('/:id_factura/envios-correo', authMiddleware, FacturacionController.historialCorreos);
+
 // Admin: reinsertar traslado en PolyDB cuando falló el insert original
 // POST /api/facturas/reinsertar-poly/:id_factura
 router.post('/reinsertar-poly/:id_factura', authMiddleware, FacturacionController.reinsertarEnPolyDB);
@@ -57,12 +63,19 @@ router.post('/:id_factura/deshacer', authMiddleware, FacturacionController.desha
 // POST /api/facturas/:id_factura/traspaso-pdf
 router.post('/:id_factura/traspaso-pdf', authMiddleware, FacturacionController.generarTraspasoPdf);
 
+// Lotes del pedido, para imprimir el traslado / traspaso con otro lote
+router.get('/:id_factura/traslado-lotes', authMiddleware, FacturacionController.getLotesTraslado);
+
 // POST /api/facturas/:id_factura/traslado-pdf
 router.post('/:id_factura/traslado-pdf', authMiddleware, FacturacionController.generarTrasladoPdf);
 
 // PDF con detalle SAT por renglón (Clave SAT + Clave de Unidad SAT)
 // POST /api/facturas/:id_factura/pdf-sat
 router.post('/:id_factura/pdf-sat', authMiddleware, FacturacionController.generarPdfDetalleSAT);
+
+// PDF de una factura timbrada con otro lote impreso (no cambia el CFDI ni la existencia)
+router.get('/:id_factura/pdf-lotes', authMiddleware, FacturacionController.getLotesImpresos);
+router.post('/:id_factura/pdf-lotes', authMiddleware, FacturacionController.generarPdfConLotes);
 
 // POST /api/facturas/:id_factura/pdf-egreso-detallado  (egreso con un renglón por artículo devuelto, solo imprimir)
 router.post('/:id_factura/pdf-egreso-detallado', authMiddleware, FacturacionController.generarPdfEgresoDetallado);

@@ -105,9 +105,9 @@ class Venta extends Model {
   declare tipo_venta: "CONTADO" | "CREDITO" | "APARTADO" | "MOSTRADOR";
 
   @Column({
-    type: DataType.ENUM("CONFIRMADA", "PENDIENTE", "CANCELADA"),
+    type: DataType.ENUM("CONFIRMADA", "PENDIENTE", "CANCELADA", "DEVUELTA"),
   })
-  declare status_venta: "CONFIRMADA" | "PENDIENTE" | "CANCELADA";
+  declare status_venta: "CONFIRMADA" | "PENDIENTE" | "CANCELADA" | "DEVUELTA";
 
   @Column({
     type: DataType.TEXT,

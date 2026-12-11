@@ -28,7 +28,7 @@ export function toAgentPath(localPath: string): string {
 
 // Mientras no haya impresora de tickets para la estación PEDIDOS, la hoja del pedido sale como etiqueta PDF en la
 // impresora de bultos. Poner en false para volver al ticket ESC/POS en la estación PEDIDOS.
-const PEDIDO_ALMACEN_EN_IMPRESORA_BULTOS = true;
+const PEDIDO_ALMACEN_EN_IMPRESORA_BULTOS = false;
 
 export const TrabajoImpresionService = {
     /**CHEQUEO */
@@ -224,7 +224,21 @@ export const TrabajoImpresionService = {
         }
 
         // console.log(data);
-        return await TrabajoImpresionRepository.create(data);
+        const trabajo = await TrabajoImpresionRepository.create(data);
+
+        // Remisión al terminar el pedido: 2 copias (igual que la factura al timbrar). Cada copia es un trabajo
+        // independiente. Las reimpresiones manuales no mandan `copias` y salen de una sola.
+        if (tipo_documento === 'REMISION') {
+            const copias = Math.min(Math.max(Number(extraBody?.copias) || 1, 1), 3);
+            for (let copia = 2; copia <= copias; copia++) {
+                try {
+                    await TrabajoImpresionRepository.create({ ...data, referencia_codigo: `COPIA-${copia}` });
+                } catch (e: any) {
+                    console.warn(`[Impresion] No se pudo crear la copia ${copia} de ${data.cod_interno_pedido}: ${e.message}`);
+                }
+            }
+        }
+        return trabajo;
     },
 
 

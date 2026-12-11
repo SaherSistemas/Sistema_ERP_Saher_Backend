@@ -11,6 +11,8 @@ import {
 } from '../interfaces/Facturacion.dto';
 import { RUTA_FACTURACION, RUTA_PDFS } from '../helpers/pdf.helper';
 import { generarTrasladoPDFBuffer } from '../helpers/traslado.pdf';
+import { validarLotes, CambioLotes } from '../helpers/lotes_impresos';
+import { foliosAcumulados } from '../../Almacen/Pedido/helpers/acumulados';
 import { generarTraspasoCompletoPDFBuffer, TraspasoItem } from '../helpers/traspaso.pdf';
 import { fmt2, fmt4 } from '../helpers/sat.helper';
 import {
@@ -145,6 +147,32 @@ async function construirPdfTraspaso(p: {
         calle_empre: null, colonia_empre: null, municipio_empre: null, estado_empre: null, cp_empre: null,
         nom_empre_receptor: cab.nom_empre_receptor ?? null,
     }, itemsTraspaso);
+}
+
+// Pone en los conceptos los lotes capturados a mano (solo para imprimir; no toca el pedido ni la existencia)
+async function aplicarOtrosLotes(conceptos: ConceptoFacturacion[], cambios: CambioLotes[], id_empresa: string) {
+    const bitacora: string[] = [];
+    for (const cambio of cambios) {
+        const concepto = conceptos[Number(cambio?.indice)];
+        if (!concepto?.lotes.length) throw new Error('Un renglón ya no coincide con el pedido; vuelve a abrir la ventana.');
+        const originales = concepto.lotes.map(l => ({ lote: l.lote, caducidad: l.fecha_venci, piezas: l.cantidad }));
+        const nuevos = validarLotes(concepto.descripcion.trim(), originales, cambio.lotes);
+
+        const lotes: ConceptoFacturacion['lotes'] = [];
+        for (const n of nuevos) {
+            const origen = concepto.lotes.find(l => l.lote === n.lote)
+                ?? await FacturacionRepository.getProveedorDeLote(concepto.id_articulo, n.lote, id_empresa);
+            lotes.push({
+                lote: n.lote, fecha_venci: n.caducidad, cantidad: n.piezas,
+                folio_factura_proveedor: origen?.folio_factura_proveedor ?? null,
+                nom_proveedor: origen?.nom_proveedor ?? null,
+            });
+        }
+        const texto = (ls: ConceptoFacturacion['lotes']) => ls.map(l => `${l.lote} (${l.cantidad})`).join(' / ');
+        bitacora.push(`${concepto.descripcion.trim()}: ${texto(concepto.lotes)} -> ${texto(lotes)}`);
+        concepto.lotes = lotes;
+    }
+    return bitacora.join(' | ');
 }
 
 function fechaVenciToDate(fechaVenci: string): string {
@@ -800,12 +828,19 @@ export const FacturacionService = {
 
     // Pedido de PolyDB ya recibido: pasa de C (capturado) a B (cancelado). Solo toca el que sigue en C.
     _cerrarPedidoPoly: async (cod_int_pedido_alm?: string | null, transaction?: Transaction) => {
-        const num = numeroPedidoPoly(cod_int_pedido_alm);
-        if (num === null) return;
-        await dbPoly.query(
-            `UPDATE pedido SET pdistatuc = 'B' WHERE pdicdpdin = :num AND empcdempn = 20 AND pdistatuc = 'C'`,
-            { replacements: { num }, type: QueryTypes.UPDATE, transaction },
-        );
+        if (numeroPedidoPoly(cod_int_pedido_alm) === null) return;
+        // Si este pedido acumuló otros de PolyDB, esos se cierran junto con él
+        const [local] = await dbLocal.query<{ comentario_vale: string | null }>(
+            `SELECT comentario_vale FROM pedido_almacen WHERE cod_int_pedido_alm = :cod LIMIT 1`,
+            { replacements: { cod: cod_int_pedido_alm }, type: QueryTypes.SELECT });
+        for (const folio of [cod_int_pedido_alm, ...foliosAcumulados(local?.comentario_vale)]) {
+            const num = numeroPedidoPoly(folio);
+            if (num === null) continue;
+            await dbPoly.query(
+                `UPDATE pedido SET pdistatuc = 'B' WHERE pdicdpdin = :num AND empcdempn = 20 AND pdistatuc = 'C'`,
+                { replacements: { num }, type: QueryTypes.UPDATE, transaction },
+            );
+        }
     },
 
     // ── Helper compartido: insert en POS viejo (rme0010/rme00101/rme00102) ────
@@ -1740,7 +1775,23 @@ export const FacturacionService = {
 
     // Hoja de traspaso de un traslado ya emitido (botón "Traspaso" de Facturas Emitidas).
     // Rearma el documento con lo que se chequeó del pedido; no cambia stock ni estatus de nada.
-    generarHojaTraspaso: async (id_factura: string, id_empresa: string) => {
+    // Renglones con lote del pedido, para capturar otro lote en el traslado / traspaso
+    getLotesTraslado: async (id_factura: string) => {
+        const factura = await Facturas.findByPk(id_factura);
+        if (!factura?.id_pedido_alm) throw new Error('La factura no tiene un pedido asociado.');
+        const conceptos = await FacturacionRepository.getConceptos(factura.id_pedido_alm);
+        return conceptos
+            .map((c, indice) => ({
+                indice,
+                codigo: String(c.cod_barras ?? '').trim(),
+                descripcion: c.descripcion,
+                cantidad: c.cantidad,
+                lotes: c.lotes.map(l => ({ lote: l.lote, caducidad: l.fecha_venci, piezas: l.cantidad })),
+            }))
+            .filter(r => r.lotes.length > 0);
+    },
+
+    generarHojaTraspaso: async (id_factura: string, id_empresa: string, cambios: CambioLotes[] = [], usuario = '') => {
         const factura = await Facturas.findByPk(id_factura);
         if (!factura) throw new Error('Factura no encontrada');
         if (!factura.id_pedido_alm) throw new Error('La factura no tiene un pedido asociado.');
@@ -1754,6 +1805,10 @@ export const FacturacionService = {
         }
         if (!conceptos.length) throw new Error('El pedido no tiene artículos chequeados para el traspaso.');
 
+        const cambiados = cambios.length ? await aplicarOtrosLotes(conceptos, cambios, id_empresa) : '';
+        if (cambiados) console.warn(`[generarHojaTraspaso] ${usuario} generó el traspaso ${factura.folio_factura} con otro lote. ${cambiados}`);
+        const sufijo = cambiados ? '_LOTE' : '';
+
         const folio = parseInt(String(factura.folio_factura), 10) || 0;
         const buffer = await construirPdfTraspaso({
             cab, conceptos, folio,
@@ -1763,17 +1818,17 @@ export const FacturacionService = {
         // Se deja también en la carpeta de PDFs, con el mismo nombre que al facturar
         try {
             if (!fs.existsSync(RUTA_PDFS)) fs.mkdirSync(RUTA_PDFS, { recursive: true });
-            fs.writeFileSync(require('path').join(RUTA_PDFS, `TRA_${folio}_${cab.cod_int_pedido_alm}_traspaso.pdf`), buffer);
+            fs.writeFileSync(require('path').join(RUTA_PDFS, `TRA_${folio}_${cab.cod_int_pedido_alm}_traspaso${sufijo}.pdf`), buffer);
         } catch (e: any) {
             console.warn('[generarHojaTraspaso] No se pudo guardar el PDF en disco:', e.message);
         }
 
-        return { buffer, nombre: `Traspaso_${folio}.pdf` };
+        return { buffer, nombre: `Traspaso_${folio}${sufijo}.pdf` };
     },
 
     // Regenera el PDF del documento de traslado bajo demanda — para traslados
     // (tipo T) o para facturas de Ingreso de clientes empresa propia.
-    generarHojaTraslado: async (id_factura: string, id_empresa: string) => {
+    generarHojaTraslado: async (id_factura: string, id_empresa: string, cambios: CambioLotes[] = [], usuario = '') => {
         const factura = await Facturas.findByPk(id_factura);
         if (!factura) throw new Error('Factura no encontrada');
         if (!factura.id_pedido_alm) throw new Error('La factura no tiene un pedido asociado.');
@@ -1786,6 +1841,9 @@ export const FacturacionService = {
             throw new Error('El documento de traslado solo aplica a traslados o a facturas de clientes empresa propia.');
         }
         if (!conceptos.length) throw new Error('El pedido no tiene conceptos para el traslado.');
+
+        const cambiados = cambios.length ? await aplicarOtrosLotes(conceptos, cambios, id_empresa) : '';
+        if (cambiados) console.warn(`[generarHojaTraslado] ${usuario} generó el traslado ${factura.folio_factura} con otro lote. ${cambiados}`);
 
         const totales = calcularTotales(conceptos);
         const folio = parseInt(String(factura.folio_factura), 10) || 0;
@@ -1822,7 +1880,7 @@ export const FacturacionService = {
             })),
         });
 
-        return { buffer, nombre: `Traslado_${folio}.pdf` };
+        return { buffer, nombre: `Traslado_${folio}${cambiados ? '_LOTE' : ''}.pdf` };
     },
 
     // Vuelve a generar el .txt de un consolidado de vales (CFDI a Público en General) ya registrado: lee sus renglones
@@ -1870,9 +1928,17 @@ export const FacturacionService = {
                 SELECT dpa.id_articulo, dpa.precio_venta,
                        COALESCE(las.numero_lote_sucursal, dpal.lote_factura_numero) AS lote,
                        COALESCE(las.fecha_venci_lote_sucursal::text, dpal.lote_factura_fecha::text) AS fecha_venci,
-                       dpac.cant_chequeada AS cant_lote
+                       dpac.cantidad AS cant_lote
                 FROM detalle_pedido_almacen dpa
-                JOIN detalle_pedido_almacen_chequeo dpac ON dpac.id_detalle_pedido_almacen = dpa.id_detalle_pedido_almacen
+                -- lo chequeado; si el renglón no tiene chequeos (vales viejos), lo surtido por lote (igual que al consolidar)
+                JOIN (
+                    SELECT c.id_detalle_pedido_almacen, c.id_detalle_pedido_almacen_lote, c.cant_chequeada AS cantidad
+                      FROM detalle_pedido_almacen_chequeo c
+                    UNION ALL
+                    SELECT l.id_detalle_pedido_almacen, l.id_detalle_pedido_almacen_lote, l.cantidad AS cantidad
+                      FROM detalle_pedido_almacen_lote l
+                     WHERE NOT EXISTS (SELECT 1 FROM detalle_pedido_almacen_chequeo c2 WHERE c2.id_detalle_pedido_almacen = l.id_detalle_pedido_almacen)
+                ) dpac ON dpac.id_detalle_pedido_almacen = dpa.id_detalle_pedido_almacen
                 LEFT JOIN detalle_pedido_almacen_lote dpal ON dpal.id_detalle_pedido_almacen_lote = dpac.id_detalle_pedido_almacen_lote
                 LEFT JOIN lote_articulo_sucursal las ON las.id_lote_sucursal = dpal.id_lote_sucursal
                 WHERE dpa.id_pedido_almacen IN (:ids)

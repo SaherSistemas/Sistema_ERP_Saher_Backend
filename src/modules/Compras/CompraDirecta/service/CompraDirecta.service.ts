@@ -39,8 +39,9 @@ export interface ICompraDirectaDTO {
 }
 
 export const CompraDirectaService = {
-    registrar: async (data: ICompraDirectaDTO) => {
-        const t = await dbLocal.transaction({
+    // tExterna: si viene, se usa esa transacción y quien llama hace el commit/rollback (lo usa `reemplazar`)
+    registrar: async (data: ICompraDirectaDTO, tExterna?: Transaction) => {
+        const t = tExterna ?? await dbLocal.transaction({
             isolationLevel: Transaction.ISOLATION_LEVELS.READ_COMMITTED,
         });
 
@@ -215,7 +216,7 @@ export const CompraDirectaService = {
                 id_empleado_registro: data.id_empleado_registra ?? null,
             } as any, { transaction: t });
 
-            await t.commit();
+            if (!tExterna) await t.commit();
 
             return {
                 id_factura_proveedor: idFactura,
@@ -224,7 +225,60 @@ export const CompraDirectaService = {
                 total_con_iva: totalConIva,
             };
         } catch (error) {
-            await t.rollback();
+            if (!tExterna) await t.rollback();
+            throw error;
+        }
+    },
+
+    /**
+     * Modifica una compra directa que todavía no se aplicó: se borra lo capturado y se vuelve a registrar con los datos nuevos
+     * (la factura recibe otro id). Solo si sigue en estado R, ningún renglón se ha checado y no tiene pagos.
+     */
+    reemplazar: async (id_factura: string, data: ICompraDirectaDTO, tExterna?: Transaction) => {
+        const t = tExterna ?? await dbLocal.transaction({ isolationLevel: Transaction.ISOLATION_LEVELS.READ_COMMITTED });
+        try {
+            const [f] = await dbLocal.query<any>(
+                `SELECT f.id_factura_proveedor, f.estado_factura_proveedor AS estado, f.id_compra_prove_factura AS id_comp,
+                        cp.id_compra_general, cg.tipo_compra, cg.id_empresa_sucursal
+                 FROM factura_compra_proveedor f
+                 JOIN compra_proveedor cp ON cp.id_comp = f.id_compra_prove_factura
+                 JOIN compra_general cg ON cg.id_compra_general = cp.id_compra_general
+                 WHERE f.id_factura_proveedor = :id FOR UPDATE OF f`,
+                { type: 'SELECT' as any, replacements: { id: id_factura }, transaction: t }
+            );
+            if (!f) throw new Error('Factura no encontrada.');
+            if (f.tipo_compra !== 'DIRECTA') throw new Error('Solo se pueden modificar compras directas.');
+            if (f.id_empresa_sucursal !== data.id_empresa_sucursal) throw new Error('Esa compra no es de esta sucursal.');
+            if (f.estado !== 'R') throw new Error('La compra ya se aplicó y no se puede modificar.');
+
+            const [chk] = await dbLocal.query<any>(
+                `SELECT COUNT(*)::int AS n FROM detalle_factura_compra_proveedor WHERE id_factura_compra_proveedor = :id AND checado = true`,
+                { type: 'SELECT' as any, replacements: { id: id_factura }, transaction: t }
+            );
+            if (chk.n > 0) throw new Error('Ya hay renglones recibidos: no se puede modificar.');
+
+            const [cxp] = await dbLocal.query<any>(
+                `SELECT COALESCE(SUM(monto_pagado), 0) AS pagado FROM cuenta_por_pagar WHERE id_factura_proveedor = :id`,
+                { type: 'SELECT' as any, replacements: { id: id_factura }, transaction: t }
+            );
+            if (Number(cxp.pagado) > 0) throw new Error('La factura ya tiene pagos: no se puede modificar.');
+
+            const r = { id: id_factura, comp: f.id_comp, cg: f.id_compra_general };
+            const borrar = async (sql: string) => dbLocal.query(sql, { replacements: r, transaction: t });
+            await borrar(`DELETE FROM lotes_recibidos_compra WHERE id_detallecompr_recibido IN (SELECT id_detcomprec FROM detalle_compra_recibido WHERE idcompr_detcomprec = :comp)`);
+            await borrar(`DELETE FROM detalle_compra_recibido WHERE idcompr_detcomprec = :comp`);
+            await borrar(`DELETE FROM lote_factura_compra_proveedor WHERE id_det_factura_proveedor IN (SELECT id_factura_proveedor_detalle FROM detalle_factura_compra_proveedor WHERE id_factura_compra_proveedor = :id)`);
+            await borrar(`DELETE FROM detalle_factura_compra_proveedor WHERE id_factura_compra_proveedor = :id`);
+            await borrar(`DELETE FROM cuenta_por_pagar WHERE id_factura_proveedor = :id`);
+            await borrar(`DELETE FROM factura_compra_proveedor WHERE id_factura_proveedor = :id`);
+            await borrar(`DELETE FROM compra_proveedor WHERE id_comp = :comp`);
+            await borrar(`DELETE FROM compra_general WHERE id_compra_general = :cg`);
+
+            const nueva = await CompraDirectaService.registrar(data, t);
+            if (!tExterna) await t.commit();
+            return nueva;
+        } catch (error) {
+            if (!tExterna) await t.rollback();
             throw error;
         }
     },

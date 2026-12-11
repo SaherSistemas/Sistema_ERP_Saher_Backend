@@ -82,7 +82,7 @@ const ListaVentas = [
   {
     model: Venta_Pago,
     as: "venta_pago",
-    attributes: ["monto"],
+    attributes: ["monto", "marca_tarjeta", "autorizacion_terminal"],
     include: [
       {
         model: Metodo_de_Pago,

@@ -7,7 +7,7 @@ import {
 import { IRecetaDesdeVenta } from "../RecetaMedica/RecetaMedica.interface";
 
 export type TipoVenta = "CONTADO" | "CREDITO" | "APARTADO" | "MOSTRADOR";
-export type StatusVenta = "CONFIRMADA" | "PENDIENTE" | "CANCELADA";
+export type StatusVenta = "CONFIRMADA" | "PENDIENTE" | "CANCELADA" | "DEVUELTA";
 
 export interface IVenta {
   id_venta: string;

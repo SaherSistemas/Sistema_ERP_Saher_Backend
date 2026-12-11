@@ -33,6 +33,7 @@ export const MovimientoCajaService = {
         const conceptosSalida: ConceptoMovimiento[] = [
             "CANCELACION DE VENTA",
             "DEVOLUCION PARCIAL",
+            "DEVOLUCION DE VENTA",
             "RETIRO PARCIAL"
         ];
 

@@ -11,6 +11,7 @@ export type ConceptoMovimiento =
     | "VENTA"
     | "CANCELACION DE VENTA"
     | "DEVOLUCION PARCIAL"
+    | "DEVOLUCION DE VENTA"
     | "RETIRO PARCIAL"
     | "DEPOSITO"
     | "AJUSTE DE CAJA"

@@ -178,6 +178,17 @@ export class CompraProveedorController {
         }
     }
 
+    // DELETE /compras_proveedor/:id_comp → borra una orden Capturada que no se ha enviado
+    static eliminarOrden = async (req: Request, res: Response) => {
+        try {
+            const r = await compraProveedorService.eliminarOrdenCapturada(req.params.id_comp, (req as any).user?.username ?? '');
+            res.status(200).json({ mensaje: 'Orden borrada.', ...r });
+        } catch (error: any) {
+            console.error('[eliminarOrden]', error);
+            res.status(400).json({ message: error?.message ?? 'No se pudo borrar la orden.' });
+        }
+    }
+
     static reabrirParaNuevaFactura = async (req: Request, res: Response) => {
         try {
             const { id_comp } = req.params;

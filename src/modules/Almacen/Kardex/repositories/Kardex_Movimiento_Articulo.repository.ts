@@ -589,6 +589,67 @@ export const Kardex_Movimiento_ArticuloRepository = {
   },
 
 
+  // Venta de MOSTRADOR (punto de venta): una salida VENTA por cada lote usado, en la misma transacción que el descuento de stock.
+  // documento_ref guarda el id de la venta (no hay pedido). Así el kardex y el Cuadre de existencias también ven las ventas del POS.
+  registrarSalidaPorVentaMostrador: async (opts: {
+    id_venta: string;
+    id_empresa: string;
+    id_empleado: string;
+    lineas: { id_articulo: string; id_lote: string; cantidad: number }[];
+    t: Transaction;
+  }) => {
+    const { id_venta, id_empresa, id_empleado, lineas, t } = opts;
+    const validas = lineas.filter(l => l.id_lote && Number(l.cantidad) > 0);
+    if (!validas.length) return;
+    const now = new Date();
+    await Kardex_Movimientos_Articulos.bulkCreate(
+      validas.map(l => ({
+        id_empresa,
+        fecha: now,
+        id_articulo: l.id_articulo,
+        id_lote: l.id_lote,
+        tipo_movimiento: 'VENTA' as const,
+        categoria: 'Entrada_Salida' as const,
+        cantidad_movimiento: Number(l.cantidad),
+        id_pedido: null,
+        documento_ref: id_venta,
+        id_empleado,
+        notas: `Venta de mostrador (POS) - Venta ${id_venta}`,
+      })),
+      { transaction: t }
+    );
+  },
+
+  // Cancelación de una venta de mostrador: la salida se conserva y una ENTRADA la compensa (queda la huella, igual que al cancelar facturas)
+  registrarEntradaPorCancelacionVentaMostrador: async (opts: {
+    id_venta: string;
+    id_empresa: string;
+    id_empleado: string;
+    lineas: { id_articulo: string; id_lote: string; cantidad: number }[];
+    t: Transaction;
+  }) => {
+    const { id_venta, id_empresa, id_empleado, lineas, t } = opts;
+    const validas = lineas.filter(l => l.id_lote && Number(l.cantidad) > 0);
+    if (!validas.length) return;
+    const now = new Date();
+    await Kardex_Movimientos_Articulos.bulkCreate(
+      validas.map(l => ({
+        id_empresa,
+        fecha: now,
+        id_articulo: l.id_articulo,
+        id_lote: l.id_lote,
+        tipo_movimiento: 'ENTRADA' as const,
+        categoria: 'Entrada_Salida' as const,
+        cantidad_movimiento: Number(l.cantidad),
+        id_pedido: null,
+        documento_ref: id_venta,
+        id_empleado,
+        notas: `Cancelación de venta de mostrador (POS) - Venta ${id_venta}`,
+      })),
+      { transaction: t }
+    );
+  },
+
   findMovimientos: async (filtros: IFiltrosMovimientos) => {
     const { id_empresa, id_articulo, tipo_movimiento, categoria, fecha_inicio, fecha_fin, page = 1, limit = 50 } = filtros;
 

@@ -538,6 +538,7 @@ export const CatalogoComercialService = {
                 descripcion_generica: r.des_gener_artic,
                 iva: r.tipo_de_iva,
                 codigo_interno: r.cod_int_artic,
+                codigo_barras: String(r.cod_barr_artic ?? '').trim(),
 
                 existencia_total: Number(r.existencia_total ?? 0),
                 existencia_disponible: Number(r.existencia_disponible ?? 0),

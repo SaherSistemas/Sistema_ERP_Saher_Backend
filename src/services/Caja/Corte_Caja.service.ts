@@ -1,3 +1,4 @@
+import { QueryTypes } from "sequelize";
 import { dbLocal } from "../../config/db";
 import { ICorteCaja, ICreateOrUpdateCorteCaja } from "../../interface/Caja/Corte_Caja.interface";
 import Caja from "../../models/Caja/Caja";
@@ -23,18 +24,20 @@ export const CorteCajaService = {
         return await CorteCajaRepository.getCortesAbiertosporEmpresa(id_empre);
     },
 
+    getResumenPorCaja: async (id_caja: string) => {
+        return await CorteCajaRepository.getResumenPorCaja(id_caja);
+    },
+
+    // Efectivo que debe haber en el cajón: fondo inicial (sin método) + movimientos en EFECTIVO (ventas, retiros, cancelaciones).
+    // Antes se sumaba todo, y los pagos con tarjeta o monedero inflaban el "total en caja" y disparaban retiros de efectivo falsos.
     calcularTotalCaja: async (id_corte: string) => {
-        const movimientos = await Movimiento_Caja.findAll({
-            where: { id_corte },
-        });
-
-        let total = 0;
-
-        movimientos.forEach(m => {
-            total += Number(m.monto_movimiento);
-        });
-
-        return total;
+        const [r] = await dbLocal.query<{ total: string }>(`
+            SELECT COALESCE(SUM(m.monto_movimiento), 0) AS total
+            FROM movimiento_caja m
+            LEFT JOIN metodo_de_pago mp ON mp.id_metodo_pago = m.id_metodo_pago
+            WHERE m.id_corte = :id_corte AND (m.id_metodo_pago IS NULL OR mp.clave_metodo_pago = 'EFECTIVO')
+        `, { type: QueryTypes.SELECT, replacements: { id_corte } });
+        return Number(r?.total ?? 0);
     },
 
 
@@ -108,8 +111,12 @@ export const CorteCajaService = {
         }
     },
 
-    updateCorteCaja: async (id_caja: string, id_usuario_cierre: string, monto_declarado: number) => {
-        return await CorteCajaRepository.updateCorteCaja(id_caja, id_usuario_cierre, monto_declarado);
+    getResumenCierre: async (id_corte: string) => {
+        return await CorteCajaRepository.getResumenCierre(id_corte);
+    },
+
+    updateCorteCaja: async (id_caja: string, id_usuario_cierre: string, monto_declarado?: number | null, id_corte?: string | null) => {
+        return await CorteCajaRepository.updateCorteCaja(id_caja, id_usuario_cierre, monto_declarado, id_corte);
     },
 
 

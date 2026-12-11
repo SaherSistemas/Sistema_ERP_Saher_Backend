@@ -23,6 +23,8 @@ router.get('/compraProveedorPorRecibir/:id_empresa_sucursal', CompraProveedorCon
 
 router.patch('/marcarRecibida/:id_comp', CompraProveedorController.marcarCompraProveedorComoRecibida)
 
+router.delete('/:id_comp', authMiddleware, CompraProveedorController.eliminarOrden) //BORRAR ORDEN CAPTURADA NO ENVIADA
+
 router.patch('/reabrirParaNuevaFactura/:id_comp', authMiddleware, CompraProveedorController.reabrirParaNuevaFactura)
 
 router.patch('/iniciarChecado/:id_comp', CompraProveedorController.iniciarChecado)

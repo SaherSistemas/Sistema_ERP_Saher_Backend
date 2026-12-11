@@ -29,6 +29,32 @@ export class CorteCajaController {
   };
 
 
+  // GET /corte_caja/resumen/caja/:id_caja → cada corte con lo vendido, forma de pago y total en caja
+  static getResumenPorCaja = async (req: Request, res: Response) => {
+    try {
+      const { id_caja } = req.params;
+      res.status(200).json(await CorteCajaService.getResumenPorCaja(id_caja));
+    } catch (error) {
+      console.error(error);
+      res.status(500).json({ mensaje: "Error obteniendo el resumen de la caja." });
+    }
+  };
+
+  static getResumenCierre = async (req: Request, res: Response) => {
+    try {
+      const { id_corte } = req.params;
+      const resumen = await CorteCajaService.getResumenCierre(id_corte);
+      if (!resumen) {
+        res.status(404).json({ mensaje: "Corte no encontrado." });
+        return;
+      }
+      res.status(200).json(resumen);
+    } catch (error) {
+      console.error(error);
+      res.status(500).json({ mensaje: "Error obteniendo el resumen del cierre." });
+    }
+  };
+
   static getTotalCaja = async (req: Request, res: Response) => {
     try {
       const { id_corte } = req.params;
@@ -105,14 +131,17 @@ export class CorteCajaController {
     }
   };
 
-  static update = async (req: Request, res: Response) => {
+  static update = async (req: AuthedRequest, res: Response) => {
     try {
       const { id_caja } = req.params;
-      const { id_usuario_cierre, monto_declarado } = req.body;
+      const { id_usuario_cierre, monto_declarado, id_corte } = req.body;
+      // Quien cierra es el usuario con sesión; el valor del body solo se usa como respaldo (clientes viejos)
+      const quienCierra = req.user?.id_referencia_persona ?? id_usuario_cierre;
       const corteActualizado = await CorteCajaService.updateCorteCaja(
         id_caja,
-        id_usuario_cierre,
-        monto_declarado
+        quienCierra,
+        monto_declarado ?? null,
+        id_corte ?? null
       );
       res.status(200).json(corteActualizado);
     } catch (error) {

@@ -96,6 +96,10 @@ import Lote_Usado_VentaRouter from './LotesYCaducidades/Lote_Usado_VentaRouter';
 //Venta
 import Detalle_VentaRouter from './Venta/Detalle_VentaRouter';
 import VentaRouter from './Venta/VentaRouter';
+import TurnoRouter from './Venta/TurnoRouter';
+import PacienteRouter from './Venta/PacienteRouter';
+import ConsultorioRouter from './Venta/ConsultorioRouter';
+import EntradaSucursalRouter from '../modules/Compras/EntradaSucursal/EntradaSucursal.router';
 import Venta_PagoRouter from './Venta/Venta_PagoRouter';
 
 //Lista Precios
@@ -254,6 +258,10 @@ router.use('/lote_usado_venta', Lote_Usado_VentaRouter);
 //Venta
 router.use('/detalle_venta', Detalle_VentaRouter);
 router.use('/venta', VentaRouter);
+router.use('/turno', TurnoRouter);
+router.use('/paciente', PacienteRouter);
+router.use('/consultorio', ConsultorioRouter);
+router.use('/entrada-sucursal', EntradaSucursalRouter);
 router.use('/ventapago', Venta_PagoRouter);
 
 //Lista Precios

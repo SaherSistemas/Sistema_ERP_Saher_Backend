@@ -1,4 +1,5 @@
 import type { Request, Response } from 'express';
+import { idsDeServicios } from '../../../../utils/servicios';
 import { LotesArticuloSucursalService } from '../services/Lote_ArticuloSucursal.service';
 import { Console } from 'console';
 
@@ -89,6 +90,12 @@ export class LotesArticuloSucursalController {
 
       if (!cantidadSolicitada || cantidadSolicitada <= 0) {
         res.status(400).json({ mensaje: "Cantidad solicitada inválida." });
+      }
+
+      // Un servicio (consulta, inyección…) no tiene existencia: siempre se puede vender
+      if ((await idsDeServicios([id_artic])).size > 0) {
+        res.json({ id_artic, cantidadSolicitada, existenciaDisponible: null, puedeVender: true, es_servicio: true });
+        return;
       }
 
       const existencia = await LotesArticuloSucursalService.getExistenciaTotal(

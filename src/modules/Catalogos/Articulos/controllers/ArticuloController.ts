@@ -68,6 +68,19 @@ export class ArticuloController {
       res.status(500).json({ message: 'Error al buscar los artículos.' });
     }
   };
+  // GET /articulo/buscar-existencia?q=...&id_empresa=...  → artículos con la existencia disponible de esa sucursal (punto de venta)
+  static buscarConExistencia = async (req: Request, res: Response) => {
+    try {
+      const q = String(req.query.q ?? '').trim();
+      const id_empresa = String(req.query.id_empresa ?? '').trim();
+      if (!id_empresa) { res.status(400).json({ message: 'id_empresa es requerido.' }); return; }
+      if (q.length < 2) { res.status(200).json([]); return; }
+      res.status(200).json(await ArticuloService.buscarConExistencia(q, id_empresa));
+    } catch (error: any) {
+      console.error('buscarConExistencia:', error.message);
+      res.status(500).json({ message: 'Error al buscar los artículos.' });
+    }
+  };
   static getByCodigoBarras = async (req: Request, res: Response) => {
     try {
       const { cod_barr_artic } = req.params;

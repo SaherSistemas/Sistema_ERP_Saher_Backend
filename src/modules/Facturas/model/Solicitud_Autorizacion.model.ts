@@ -15,13 +15,14 @@ export default class Solicitud_Autorizacion extends Model {
     declare id_solicitud_autorizacion: string;
 
     @Column({ type: DataType.STRING(10), allowNull: false })
-    declare tipo: 'CREDITO' | 'PRECIOS';
+    declare tipo: 'CREDITO' | 'PRECIOS' | 'DEVOLUCION';
 
     @Column({ type: DataType.STRING(5), allowNull: false, defaultValue: 'PEN' })
     declare estatus: 'PEN' | 'AUT' | 'REC' | 'CAN' | 'USA';
 
-    @Column({ type: DataType.UUID, allowNull: false })
-    declare id_pedido_alm: string;
+    // Las devoluciones de ventas del mostrador no tienen pedido (datos.id_venta las identifica)
+    @Column({ type: DataType.UUID, allowNull: true })
+    declare id_pedido_alm: string | null;
 
     @Column({ type: DataType.STRING(80), allowNull: true })
     declare cod_pedido: string | null;
@@ -32,6 +33,7 @@ export default class Solicitud_Autorizacion extends Model {
     @Column({ type: DataType.STRING(250), allowNull: true })
     declare cliente_nombre: string | null;
 
+    // DEVOLUCION: { id_venta, folio, motivo, total_venta, efectivo_a_entregar, articulos: [...], pagos: [...] }
     // CREDITO: { limite, adeudo_actual, monto_factura, adeudo_resultante, excedente }
     // PRECIOS: { lineas: [{ id_detalle_pedido_almacen, des_artic, cant_pedida, precio_pedido, precio_actual, diferencia }], totales }
     @Column({ type: DataType.JSONB, allowNull: false, defaultValue: {} })
