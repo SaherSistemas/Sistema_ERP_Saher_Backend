@@ -334,7 +334,7 @@ export class Pedido_AlmacenController {
   };
   static asignarPedidoSurtidor = async (req: AuthedRequest, res: Response) => {
     try {
-      const resultado = await Pedido_AlmacenService.asignarPedidoSurtidor(req.user.id_referencia_persona, req.user.id_empresa);
+      const resultado = await Pedido_AlmacenService.asignarPedidoSurtidor(req.user.id_referencia_persona, req.user.id_empresa, req.body?.id_pedido_alm || undefined);
       res.status(200).json(resultado);
     } catch (error: any) {
       console.log(error);

@@ -174,11 +174,21 @@ export const Detalle_Pedido_AlmacenRepository = {
       //    excepto los que tienen registro en detalle_pedido_negado (se conservan para compras)
       const detallesAEliminar = detallesActuales.filter(d => !idsArticulosNuevoCarrito.includes(d.id_articulo));
       for (const detalle of detallesAEliminar) {
-        const tieneNegado = await Detalle_Pedido_Negado.findOne({
+        // Si quitan el renglón del pedido, ya no hay nada que comprar para ese pedido: se borran también sus negados
+        // pendientes. Si alguno ya fue recuperado (comprado/entregado), el renglón no se puede quitar.
+        const negados = await Detalle_Pedido_Negado.findAll({
           where: { id_detalle_pedido_almacen: detalle.id_detalle_pedido_almacen },
           transaction: t,
         });
-        if (tieneNegado) continue; // conservar — compras lo necesita
+        if (negados.some((n: any) => n.recuperado)) {
+          throw { status: 400, message: 'Ese artículo ya tiene un negado recuperado en este pedido; no se puede quitar.' };
+        }
+        if (negados.length) {
+          await Detalle_Pedido_Negado.destroy({
+            where: { id_detalle_pedido_almacen: detalle.id_detalle_pedido_almacen },
+            transaction: t,
+          });
+        }
         await detalle.destroy({ transaction: t });
       }
 

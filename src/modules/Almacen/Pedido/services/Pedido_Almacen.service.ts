@@ -972,20 +972,32 @@ export const Pedido_AlmacenService = {
 
   // Un doble clic (o dos peticiones seguidas del mismo usuario) no debe asignar dos veces: la segunda espera y recibe el
   // mismo resultado que la primera.
-  asignarPedidoSurtidor: async (id_usuario: string, id_empresa: string): Promise<any> => {
+  // id_pedido_elegido (opcional): el surtidor escoge cuál pedido surtir; si no viene, se le da el más urgente.
+  asignarPedidoSurtidor: async (id_usuario: string, id_empresa: string, id_pedido_elegido?: string): Promise<any> => {
     const enCurso = asignacionesEnCurso.get(id_usuario);
     if (enCurso) return enCurso;
-    const trabajo = Pedido_AlmacenService.asignarPedidoSurtidorUnico(id_usuario, id_empresa);
+    const trabajo = Pedido_AlmacenService.asignarPedidoSurtidorUnico(id_usuario, id_empresa, id_pedido_elegido);
     asignacionesEnCurso.set(id_usuario, trabajo);
     try { return await trabajo; } finally { asignacionesEnCurso.delete(id_usuario); }
   },
 
-  asignarPedidoSurtidorUnico: async (id_usuario: string, id_empresa: string): Promise<any> => {
+  asignarPedidoSurtidorUnico: async (id_usuario: string, id_empresa: string, id_pedido_elegido?: string): Promise<any> => {
     // Si el usuario ya tiene un pedido asignado, se le regresa ese (no se le da otro)
     const previo = await Detalle_Pedido_Almacen_AsignacionRepository.algunPedidoAsignado(id_usuario);
     if (previo) return { mensaje: 'Ya tienes un pedido asignado.', id_pedido_alm: previo };
 
-    const pedidoMasUrgente = await Pedido_AlmacenRepository.getPedidoMasUrgentePorSurtir();
+    let pedidoMasUrgente: string | null;
+    if (id_pedido_elegido) {
+      // Pedido escogido por el surtidor: debe seguir en la lista de por surtir (nadie lo ha empezado)
+      const elegido = await Pedido_Almacen.findOne({
+        where: { id_pedido_alm: id_pedido_elegido, status_pedido_alm: 'CA', inicio_surtido: null },
+        attributes: ['id_pedido_alm'], raw: true,
+      });
+      if (!elegido) throw { status: 409, message: 'Ese pedido ya no está disponible (otro surtidor lo tomó o cambió de estado).' };
+      pedidoMasUrgente = id_pedido_elegido;
+    } else {
+      pedidoMasUrgente = await Pedido_AlmacenRepository.getPedidoMasUrgentePorSurtir();
+    }
     if (!pedidoMasUrgente) {
       return { mensaje: 'No hay pedidos por surtir en este momento.' };
     }
