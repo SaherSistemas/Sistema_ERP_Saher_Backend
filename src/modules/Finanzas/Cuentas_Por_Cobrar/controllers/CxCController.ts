@@ -113,6 +113,15 @@ export class CxCController {
         }
     };
 
+    static getDeudaCliente = async (req: Request, res: Response) => {
+        try {
+            res.status(200).json(await CxCService.getDeudaCliente(req.params.id_cliente_alm));
+        } catch (error) {
+            console.error(error);
+            res.status(500).json({ message: 'Error al obtener la deuda del cliente.' });
+        }
+    };
+
     static getByCliente = async (req: Request, res: Response) => {
         try {
             const { id_cliente_alm } = req.params;

@@ -167,7 +167,7 @@ async function apartadasSinPedido(id_empresa: string) {
                    COALESCE((SELECT SUM(dpal.cantidad) FROM detalle_pedido_almacen_lote dpal
                              JOIN detalle_pedido_almacen dpa ON dpa.id_detalle_pedido_almacen = dpal.id_detalle_pedido_almacen
                              JOIN pedido_almacen pa ON pa.id_pedido_alm = dpa.id_pedido_almacen
-                             WHERE dpal.id_lote_sucursal = s.id_lote AND pa.status_pedido_alm IN ('SU', 'CH', 'EM') AND pa.fecha_facturado_pedido_alm IS NULL), 0) AS resp
+                             WHERE dpal.id_lote_sucursal = s.id_lote AND (pa.status_pedido_alm IN ('SU', 'CH', 'EM') OR (pa.status_pedido_alm = 'CA' AND pa.inicio_surtido IS NOT NULL)) AND pa.fecha_facturado_pedido_alm IS NULL), 0) AS resp
             FROM stock_ubicacion_lote s WHERE s.id_empresa_sucursal = :emp AND COALESCE(s.cantidad_apartada, 0) > 0 GROUP BY s.id_lote
         ) x WHERE x.ap > x.resp`, { replacements: { emp: id_empresa }, type: QueryTypes.SELECT });
     return { lotes: num(r?.lotes), piezas: num(r?.piezas) };

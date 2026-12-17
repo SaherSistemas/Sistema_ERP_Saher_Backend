@@ -71,6 +71,8 @@ export const Cliente_AlmacenRepository = {
         ca.activo_cliente_alm,
         ca.num_telefono_cliente_alm,
         ca.rfc_cliente_alm,
+        COALESCE(ca.limite_credito_cliente_alm, 0) AS limite_credito_cliente_alm,
+        COALESCE(ca.plazo_pago_cliente_alm, 0) AS plazo_pago_cliente_alm,
         -- Pedido en captura (más reciente)
         (SELECT id_pedido_alm FROM pedido_almacen
          WHERE id_cliente_pedido_alm = ca.id_cliente_alm
@@ -100,6 +102,8 @@ export const Cliente_AlmacenRepository = {
       items: items.map(r => ({
         ...r,
         saldo_pendiente_cxc: Number(r.saldo_pendiente_cxc),
+        limite_credito_cliente_alm: Number(r.limite_credito_cliente_alm),
+        plazo_pago_cliente_alm: Number(r.plazo_pago_cliente_alm),
       })),
       totalItems: count,
       page,

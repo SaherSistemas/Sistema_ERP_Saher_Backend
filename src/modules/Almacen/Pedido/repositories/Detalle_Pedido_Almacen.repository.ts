@@ -2,6 +2,7 @@ import { Op, QueryTypes, Transaction } from 'sequelize';
 import { dbLocal } from '../../../../config/db';
 import { v4 as uuidv4 } from 'uuid';
 import Detalle_Pedido_Almacen from '../model/Detalle_Pedido_Almacen';
+import Tipo_IVA from '../../../Catalogos/Articulos/model/Tipo_IVA';
 import Articulo from '../../../Catalogos/Articulos/model/Articulo';
 import { ICreateDetallePedidoAlmacen, } from '../interface/Detalle_Pedido_Almacen.interface';
 import { ActualizarDetallesPedidoRequest, IUpdatePedidoAlmacen } from '../interface/Pedido_Almacen';
@@ -324,7 +325,9 @@ export const Detalle_Pedido_AlmacenRepository = {
       include: [
         {
           model: Articulo,
-          attributes: ['id_artic', 'cod_int_artic', 'cod_barr_artic', 'des_artic', 'des_gener_artic', 'tipo_de_iva']
+          attributes: ['id_artic', 'cod_int_artic', 'cod_barr_artic', 'des_artic', 'des_gener_artic', 'tipo_de_iva'],
+          // Tasa de IVA del artículo (fracción: 0, 0.08, 0.16) para sacar el total con IVA
+          include: [{ model: Tipo_IVA, attributes: ['id_iva', 'porcentaje_iva'] }]
         },
         {
           model: Detalle_Pedido_Almacen_Chequeo,

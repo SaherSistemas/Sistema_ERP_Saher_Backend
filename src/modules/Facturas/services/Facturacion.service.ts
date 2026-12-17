@@ -2582,66 +2582,78 @@ export async function timbrarIngresoPublicoGeneral(id_factura: string): Promise<
     }
 }
 
-// ── Público General: genera una Factura de Ingreso NUEVA por cada abono ──────
-// (folio, UUID y .txt propios), por el monto de ESE abono con su base e IVA
-// prorateados contra el total de la venta — no se espera a que el CxC quede
-// liquidado. Se llama desde CxC.service.ts cada vez que se aplica un pago.
-export async function generarFacturaAbonoPublicoGeneral(opts: {
+// ── Público General: genera UNA Factura de Ingreso NUEVA por los abonos indicados ──────
+// (folio, UUID y .txt propios), por el monto de CADA abono con su base e IVA prorateados contra el total de su
+// venta — no se espera a que el CxC quede liquidado. Los abonos de un mismo recibo (mismo cliente y forma de pago)
+// se juntan en una sola factura; con un solo abono es la factura de siempre.
+export interface AbonoPublicoGeneral {
     id_pedido_alm: string;
     id_cliente_alm: string;
-    id_empresa?: string;
     monto_total_venta: number;   // cxc.monto_total — base para la proporción
     monto_pago: number;          // este abono
     id_forma_pago: string;       // código SAT real del recibo (pago_cxc.id_forma_pago)
     folio_remision: number;
-}): Promise<{ ok: boolean; id_factura?: string; folio?: number; ruta_txt?: string; error?: string }> {
+}
+
+export async function generarFacturaAbonosPublicoGeneral(abonos: AbonoPublicoGeneral[], id_empresa_opt?: string): Promise<{ ok: boolean; id_factura?: string; folio?: number; ruta_txt?: string; error?: string }> {
     try {
-        const { id_pedido_alm, id_cliente_alm, monto_total_venta, monto_pago, id_forma_pago, folio_remision } = opts;
+        if (!abonos.length) return { ok: false, error: 'No hay abonos que facturar.' };
+        const { id_cliente_alm, id_forma_pago } = abonos[0];
+        if (abonos.some(a => a.id_cliente_alm !== id_cliente_alm || a.id_forma_pago !== id_forma_pago)) {
+            return { ok: false, error: 'Los abonos de una misma factura deben ser del mismo cliente y forma de pago.' };
+        }
 
         // Igual que _getEmisor en CxC.service.ts: si no viene explícita, se asume la
         // única/primera empresa (despliegue de una sola sucursal facturadora).
-        const id_empresa = opts.id_empresa ?? (await EmpresaSucursal.findOne({ raw: true }) as any)?.id_empre;
+        const id_empresa = id_empresa_opt ?? (await EmpresaSucursal.findOne({ raw: true }) as any)?.id_empre;
         if (!id_empresa) return { ok: false, error: 'No se encontró la empresa emisora.' };
 
-        const [cab, conceptos] = await Promise.all([
-            FacturacionRepository.getCabecera(id_pedido_alm, id_empresa),
-            FacturacionRepository.getConceptos(id_pedido_alm),
-        ]);
-        if (!conceptos.length) return { ok: false, error: 'El pedido no tiene conceptos registrados.' };
+        // La factura queda ligada al pedido del abono más grande
+        const principal = [...abonos].sort((a, b) => b.monto_pago - a.monto_pago)[0];
+        const cab = await FacturacionRepository.getCabecera(principal.id_pedido_alm, id_empresa);
 
-        // Cada renglón real se reduce a la proporción de este abono — se conserva el
-        // artículo/lote de origen en detalle_factura; el .txt (abajo) sí se consolida
-        // por tasa de IVA, que es el formato que pide Público General.
-        // Lo que ya se devolvió de esta remisión (devoluciones aprobadas) no se factura: se descuenta de los conceptos,
-        // para que la venta neta que se prorratea coincida con lo que el cliente de verdad debe pagar.
-        const devueltos = await dbLocal.query<any>(`
-            SELECT d.id_articulo, SUM(d.cantidad_devolucion)::float AS cantidad
-            FROM devolucion_cliente_detalle d
-            JOIN devolucion_cliente dc ON dc.id_devolucion_cliente = d.id_devolucion_cliente
-            JOIN remision r ON r.id_remision = dc.id_remision
-            WHERE r.folio_remision = :folio AND dc.estatus = 'APROBADA' AND d.id_articulo IS NOT NULL
-            GROUP BY d.id_articulo
-        `, { replacements: { folio: folio_remision }, type: QueryTypes.SELECT });
-        const porDevolver = new Map<string, number>(devueltos.map((x: any) => [String(x.id_articulo), Number(x.cantidad) || 0]));
-        const conceptosNetos = conceptos
-            .map(c => {
-                const pendiente = porDevolver.get(String(c.id_articulo)) ?? 0;
-                if (pendiente <= 0 || !(c.cantidad > 0)) return c;
-                const quitar = Math.min(pendiente, c.cantidad);
-                porDevolver.set(String(c.id_articulo), pendiente - quitar);
-                const factor = (c.cantidad - quitar) / c.cantidad;
-                return { ...c, cantidad: +(c.cantidad - quitar).toFixed(4), subtotal_linea: +(c.subtotal_linea * factor).toFixed(2) };
-            })
-            .filter(c => c.cantidad > 0);
-        if (!conceptosNetos.length) return { ok: false, error: 'Toda la mercancía de la remisión fue devuelta: no hay nada que facturar.' };
+        // Cada renglón real se reduce a la proporción de su abono — se conserva el artículo/lote de origen
+        // en detalle_factura; el .txt (abajo) sí se consolida por tasa de IVA, que es el formato de Público General.
+        const conceptosProrateados: any[] = [];
+        const errores: string[] = [];
+        for (const abono of abonos) {
+            const conceptos = await FacturacionRepository.getConceptos(abono.id_pedido_alm);
+            if (!conceptos.length) { errores.push(`La remisión ${abono.folio_remision} no tiene conceptos registrados.`); continue; }
 
-        const proporcion = monto_total_venta > 0 ? monto_pago / monto_total_venta : 1;
-        const conceptosProrateados = conceptosNetos.map(c => ({
-            ...c,
-            cantidad: +(c.cantidad * proporcion).toFixed(4),
-            subtotal_linea: +(c.subtotal_linea * proporcion).toFixed(2),
-        }));
+            // Lo que ya se devolvió de esta remisión (devoluciones aprobadas) no se factura: se descuenta de los conceptos,
+            // para que la venta neta que se prorratea coincida con lo que el cliente de verdad debe pagar.
+            const devueltos = await dbLocal.query<any>(`
+                SELECT d.id_articulo, SUM(d.cantidad_devolucion)::float AS cantidad
+                FROM devolucion_cliente_detalle d
+                JOIN devolucion_cliente dc ON dc.id_devolucion_cliente = d.id_devolucion_cliente
+                JOIN remision r ON r.id_remision = dc.id_remision
+                WHERE r.folio_remision = :folio AND dc.estatus = 'APROBADA' AND d.id_articulo IS NOT NULL
+                GROUP BY d.id_articulo
+            `, { replacements: { folio: abono.folio_remision }, type: QueryTypes.SELECT });
+            const porDevolver = new Map<string, number>(devueltos.map((x: any) => [String(x.id_articulo), Number(x.cantidad) || 0]));
+            const conceptosNetos = conceptos
+                .map(c => {
+                    const pendiente = porDevolver.get(String(c.id_articulo)) ?? 0;
+                    if (pendiente <= 0 || !(c.cantidad > 0)) return c;
+                    const quitar = Math.min(pendiente, c.cantidad);
+                    porDevolver.set(String(c.id_articulo), pendiente - quitar);
+                    const factor = (c.cantidad - quitar) / c.cantidad;
+                    return { ...c, cantidad: +(c.cantidad - quitar).toFixed(4), subtotal_linea: +(c.subtotal_linea * factor).toFixed(2) };
+                })
+                .filter(c => c.cantidad > 0);
+            if (!conceptosNetos.length) { errores.push(`Toda la mercancía de la remisión ${abono.folio_remision} fue devuelta: no hay nada que facturar.`); continue; }
+
+            const proporcion = abono.monto_total_venta > 0 ? abono.monto_pago / abono.monto_total_venta : 1;
+            conceptosNetos.forEach(c => conceptosProrateados.push({
+                ...c,
+                cantidad: +(c.cantidad * proporcion).toFixed(4),
+                subtotal_linea: +(c.subtotal_linea * proporcion).toFixed(2),
+            }));
+        }
+        if (!conceptosProrateados.length) return { ok: false, error: errores.join(' ') || 'No hay nada que facturar.' };
+
         const totalesAbono = calcularTotales(conceptosProrateados);
+        const folios = [...new Set(abonos.map(a => a.folio_remision))].sort((a, b) => a - b);
 
         const folio = await FacturacionRepository.getSiguienteFolio();
 
@@ -2652,7 +2664,7 @@ export async function generarFacturaAbonoPublicoGeneral(opts: {
                 folio,
                 tipo_cfdi: 'I',
                 origen_factura: 'PED',
-                id_pedido_alm,
+                id_pedido_alm: principal.id_pedido_alm,
                 id_cliente_alm,
                 id_empresa_facturas: id_empresa ?? undefined,
                 id_metodo_pago: 'PUE',
@@ -2695,15 +2707,20 @@ export async function generarFacturaAbonoPublicoGeneral(opts: {
             emisor, folio,
             forma_pago: id_forma_pago,
             conceptos: conceptosTxt,
-            leyenda: `Factura Generada de Remision(es) ${folio_remision}`,
+            leyenda: `Factura Generada de Remision(es) ${folios.join(', ')}`,
             nombreArchivo: `FactDig${cab.serie_facturacion_empre}${folio}-Ingresos.txt`,
         });
 
         return { ok: true, id_factura: facturaCreada.id_factura, folio, ruta_txt: ruta };
     } catch (err: any) {
-        console.error('[generarFacturaAbonoPublicoGeneral] Error:', err.message);
+        console.error('[generarFacturaAbonosPublicoGeneral] Error:', err.message);
         return { ok: false, error: err.message };
     }
+}
+
+// Un solo abono (cobro individual): misma factura de siempre
+export async function generarFacturaAbonoPublicoGeneral(opts: AbonoPublicoGeneral & { id_empresa?: string }) {
+    return generarFacturaAbonosPublicoGeneral([opts], opts.id_empresa);
 }
 
 // ── Público General sobre una factura MIGRADA sin timbrar ────────────────────

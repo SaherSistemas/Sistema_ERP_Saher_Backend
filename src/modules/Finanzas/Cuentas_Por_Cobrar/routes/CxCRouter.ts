@@ -51,6 +51,7 @@ router.get('/estado-cuenta/:id_cliente_alm', CxCController.getEstadoCuenta);
 router.get('/', CxCController.getAll);
 router.get('/vencidas', CxCController.getVencidas);
 router.get('/cliente/:id_cliente_alm', CxCController.getByCliente);
+router.get('/cliente/:id_cliente_alm/deuda', authMiddleware, CxCController.getDeudaCliente);
 
 // ─── PAGOS ────────────────────────────────────────────────────────────────────
 router.get('/pagos/pendientes', CxCController.getPagosParaAplicar);

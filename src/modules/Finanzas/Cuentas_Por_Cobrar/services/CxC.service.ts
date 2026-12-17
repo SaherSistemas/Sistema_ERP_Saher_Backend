@@ -18,7 +18,7 @@ import { FacturacionRepository } from '../../../Facturas/repositories/Facturacio
 import EmpresaSucursal from '../../../../models/Empresa_Sucursal/Empresa_Sucursal';
 import { generarReciboPDFBuffer } from '../helpers/recibo_cobranza.pdf';
 import { huellaDatos, leerReciboGuardado, guardarRecibo } from '../helpers/recibos_guardados';
-import { timbrarIngresoPublicoGeneral, generarFacturaAbonoPublicoGeneral, generarFacturaAbonoPublicoGeneralDeFactura, verificarAdmin } from '../../../Facturas/services/Facturacion.service';
+import { timbrarIngresoPublicoGeneral, generarFacturaAbonoPublicoGeneral, generarFacturaAbonosPublicoGeneral, generarFacturaAbonoPublicoGeneralDeFactura, verificarAdmin } from '../../../Facturas/services/Facturacion.service';
 import Agente_Folio_Recibo from '../../../Comercial/Agente_Venta/model/Agente_Folio_Recibo';
 import { v4 as uuidv4 } from 'uuid';
 import Cat_Bancos from '../../../Catalogos/model/Cat_Bancos';
@@ -439,6 +439,29 @@ export const CxCService = {
     },
 
     getByCliente: async (id_cliente_alm: string) => CxCRepository.getByCliente(id_cliente_alm),
+
+    // Lo que debe un cliente, documento por documento (para la tarjeta de Mis Clientes)
+    getDeudaCliente: async (id_cliente_alm: string) => {
+        const filas = await dbLocal.query<any>(`
+            SELECT cxc.id_cxc,
+                   COALESCE(f.folio_factura::text, r.folio_remision::text) AS folio,
+                   CASE WHEN cxc.id_factura IS NOT NULL THEN 'Factura' ELSE 'Remisión' END AS tipo,
+                   cxc.monto_total, cxc.saldo_pendiente, cxc.estatus_cxc,
+                   TO_CHAR(cxc.fecha_vencimiento, 'YYYY-MM-DD') AS fecha_vencimiento,
+                   (CURRENT_DATE - cxc.fecha_vencimiento)::int AS dias_vencida
+            FROM cuenta_por_cobrar cxc
+            LEFT JOIN facturas f ON f.id_factura = cxc.id_factura
+            LEFT JOIN remision r ON r.id_remision = cxc.id_remision
+            WHERE cxc.id_cliente_alm = :id AND cxc.estatus_cxc IN ('PEN','PAR','VEN') AND cxc.saldo_pendiente > 0
+            ORDER BY cxc.fecha_vencimiento ASC
+        `, { replacements: { id: id_cliente_alm }, type: QueryTypes.SELECT });
+        const documentos = filas.map((x: any) => ({
+            id_cxc: x.id_cxc, folio: x.folio, tipo: x.tipo, estatus: x.estatus_cxc,
+            total: Number(x.monto_total), saldo: Number(x.saldo_pendiente),
+            fecha_vencimiento: x.fecha_vencimiento, dias_vencida: Number(x.dias_vencida),
+        }));
+        return { documentos, saldo_total: documentos.reduce((s, d) => s + d.saldo, 0) };
+    },
 
     getVencidas: async () => CxCRepository.getVencidas(),
 
@@ -1002,8 +1025,14 @@ export const CxCService = {
             ingresosPublicoGeneral.push({ id_factura: r.id_factura ?? null, ...r });
             if (!r.ok) console.warn(`[aplicarRecibo] No se pudo generar la factura de Público General del abono: ${r.error}`);
         }
+        // Un mismo recibo = UNA factura por cliente y forma de pago (no una por cada remisión)
+        const porFactura = new Map<string, typeof abonosPublicoGeneralNuevos>();
         for (const abono of abonosPublicoGeneralNuevos) {
-            const r = await generarFacturaAbonoPublicoGeneral(abono);
+            const clave = `${abono.id_cliente_alm}|${abono.id_forma_pago}`;
+            porFactura.set(clave, [...(porFactura.get(clave) ?? []), abono]);
+        }
+        for (const grupo of porFactura.values()) {
+            const r = await generarFacturaAbonosPublicoGeneral(grupo);
             ingresosPublicoGeneral.push({ id_factura: r.id_factura ?? null, ...r });
             if (!r.ok) console.warn(`[aplicarRecibo] No se pudo generar la factura de Público General: ${r.error}`);
         }

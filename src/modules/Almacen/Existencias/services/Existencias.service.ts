@@ -13,7 +13,8 @@ import { registrarTrasladoInterno } from '../../Kardex/helpers/trasladoInterno'
 
 // Pedidos que de verdad sostienen piezas apartadas: surtidos/chequeados/empacados y aún sin facturar.
 // (Empaque deja en EM a pedidos ya facturados y "Vale entregado" es EN, por eso se usa la fecha de facturado.)
-const PEDIDO_ACTIVO_SQL = `pa.status_pedido_alm IN ('SU', 'CH', 'EM') AND pa.fecha_facturado_pedido_alm IS NULL`
+// Con el surtido por celular el pedido sigue en CA (con inicio_surtido) hasta pedir la siguiente línea: también sostiene apartadas.
+const PEDIDO_ACTIVO_SQL = `(pa.status_pedido_alm IN ('SU', 'CH', 'EM') OR (pa.status_pedido_alm = 'CA' AND pa.inicio_surtido IS NOT NULL)) AND pa.fecha_facturado_pedido_alm IS NULL`
 
 type UbicacionFila = {
     tipo_ubicacion?: string | null
@@ -82,7 +83,10 @@ export const ExistenciasService = {
                    pa.id_pedido_alm, pa.cod_int_pedido_alm, pa.status_pedido_alm,
                    cs.descrip_almacen AS status_desc,
                    ca.nom_corto_cliente_alm, ca.razon_social_cliente_alm,
-                   SUM(dpal.cantidad) AS cantidad
+                   SUM(dpal.cantidad) AS cantidad,
+                   -- Surtido con el celular: el kardex guarda "Surtido (app)" (la hoja en papel guarda "Surtido (hoja)")
+                   bool_or(EXISTS (SELECT 1 FROM kardex_movimientos_articulos k
+                                   WHERE k.id_pedido = pa.id_pedido_alm AND k.notas LIKE 'Surtido (app)%')) AS por_app
             FROM detalle_pedido_almacen_lote dpal
             JOIN detalle_pedido_almacen dpa ON dpa.id_detalle_pedido_almacen = dpal.id_detalle_pedido_almacen
             JOIN pedido_almacen pa ON pa.id_pedido_alm = dpa.id_pedido_almacen
@@ -104,6 +108,7 @@ export const ExistenciasService = {
                 status_desc: p.status_desc ?? p.status_pedido_alm,
                 cliente: String(p.nom_corto_cliente_alm ?? '').trim() || String(p.razon_social_cliente_alm ?? '').trim() || '—',
                 cantidad: Number(p.cantidad) || 0,
+                por_app: !!p.por_app,
             })
             pedidosPorLote.set(p.id_lote, lista)
         }

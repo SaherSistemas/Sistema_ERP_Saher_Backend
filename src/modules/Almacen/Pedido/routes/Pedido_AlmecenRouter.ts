@@ -1,5 +1,6 @@
 import { Router } from 'express';
 import { Pedido_AlmacenController } from '../controllers/Pedido_AlmacenController';
+import { authMiddleware } from '../../../../middleware/auth';
 
 const router = Router();
 
@@ -11,6 +12,7 @@ router.put('/actualizar_detalles', Pedido_AlmacenController.actualizarDetalles)
 router.put('/finalizar_pedido', Pedido_AlmacenController.finalizarCaptura)
 router.put('/cambiar-cotizacion', Pedido_AlmacenController.cambiarACotizacion)
 router.put('/cambiar-captura', Pedido_AlmacenController.cambiarACaptura)
+router.put('/cancelar-cotizacion', Pedido_AlmacenController.cancelarCotizacion)
 router.post('/verificar-credito', Pedido_AlmacenController.verificarCredito)
 router.post('/calcular-necesarios', Pedido_AlmacenController.calcularNecesarios)
 router.get('/sucursales-reabasto', Pedido_AlmacenController.sucursalesReabasto)
@@ -45,7 +47,10 @@ router.get('/lista-gestion', Pedido_AlmacenController.getListaGestion);
 router.get('/articulos-buscar', Pedido_AlmacenController.buscarArticulosParaPedidos);
 router.get('/pedidos-de-articulo', Pedido_AlmacenController.getPedidosDeArticulo);
 router.get('/resumen-gestion', Pedido_AlmacenController.getResumenGestion);
+router.get('/factura-pdf/:id_pedido_alm', authMiddleware, Pedido_AlmacenController.getFacturaPdfPedido);
+router.get('/credito-cliente/:id_cliente', Pedido_AlmacenController.getCreditoCliente);
 router.get('/analisis-juntar', Pedido_AlmacenController.getAnalisisJuntar);
+router.get('/analisis-juntar/manual', Pedido_AlmacenController.getAnalisisJuntarManual);
 router.post('/surtir-juntos', Pedido_AlmacenController.surtirJuntos);
 router.get('/acumulables', Pedido_AlmacenController.getAcumulables);
 router.post('/acumular', Pedido_AlmacenController.acumularPedidos);

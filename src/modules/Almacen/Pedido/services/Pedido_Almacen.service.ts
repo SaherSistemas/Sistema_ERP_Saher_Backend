@@ -1319,6 +1319,29 @@ export const Pedido_AlmacenService = {
   },
 
   // Solo lectura: por qué un pedido está en Cotización y cómo está el cliente (para autorizarlo).
+  // Crédito de un cliente mientras se arma un pedido: límite, lo que ya debe y lo que tiene en otros pedidos
+  // capturados (EC/CA). `excluir` = el pedido que se está armando, para no contarlo dos veces.
+  getCreditoCliente: async (id_cliente: string, excluir?: string) => {
+    const [cli] = await dbLocal.query<any>(
+      `SELECT COALESCE(limite_credito_cliente_alm, 0) AS limite FROM cliente_almacen WHERE id_cliente_alm = :id_cliente`,
+      { replacements: { id_cliente }, type: QueryTypes.SELECT });
+    if (!cli) throw { status: 404, message: 'Cliente no encontrado.' };
+    const [saldo] = await dbLocal.query<any>(
+      `SELECT COALESCE(SUM(saldo_pendiente), 0) AS total FROM cuenta_por_cobrar
+       WHERE id_cliente_alm = :id_cliente AND estatus_cxc IN ('PEN','PAR','VEN') AND saldo_pendiente > 0`,
+      { replacements: { id_cliente }, type: QueryTypes.SELECT });
+    const [otros] = await dbLocal.query<any>(
+      `SELECT COALESCE(SUM(d.precio_venta * d.cant_pedida), 0) AS total
+       FROM detalle_pedido_almacen d JOIN pedido_almacen p ON p.id_pedido_alm = d.id_pedido_almacen
+       WHERE p.id_cliente_pedido_alm = :id_cliente AND p.status_pedido_alm IN ('EC', 'CA')
+         ${excluir ? 'AND p.id_pedido_alm <> :excluir' : ''}`,
+      { replacements: { id_cliente, excluir: excluir ?? null }, type: QueryTypes.SELECT });
+    const limite = Number(cli.limite);
+    const saldo_total = Number(saldo?.total ?? 0);
+    const pedidos_capturados = Number(otros?.total ?? 0);
+    return { limite, saldo_total, pedidos_capturados, disponible_antes: limite - saldo_total - pedidos_capturados };
+  },
+
   getAnalisisCredito: async (id_pedido: string) => {
     const DIAS_BLOQUEO = 11; // mismo margen que verificarCredito
 
@@ -1801,7 +1824,7 @@ export const Pedido_AlmacenService = {
     const t = await dbLocal.transaction({ isolationLevel: Transaction.ISOLATION_LEVELS.READ_COMMITTED });
     try {
       const [info] = await dbLocal.query<any>(`
-        SELECT dpa.id_articulo, dpa.cant_pedida, pa.cod_int_pedido_alm, pa.status_pedido_alm
+        SELECT dpa.id_articulo, dpa.cant_pedida, pa.id_pedido_alm, pa.cod_int_pedido_alm, pa.status_pedido_alm
         FROM detalle_pedido_almacen dpa
         JOIN pedido_almacen pa ON pa.id_pedido_alm = dpa.id_pedido_almacen
         WHERE dpa.id_detalle_pedido_almacen = :id`,
@@ -1912,6 +1935,32 @@ export const Pedido_AlmacenService = {
             cant_surtida_lote: cant,
             cant_chequeada: 0,
             id_empleado: base.id_empleado,
+            estado: 'ASIGNADO',
+            fecha_asignado: new Date(),
+            inicio: null,
+            fin: null,
+            nota: null,
+          } as any, { transaction: t });
+        }
+      }
+
+      // Renglón sin ninguna fila de chequeo (ej. estaba todo negado cuando el pedido se asignó a chequeo, así que no se
+      // generó nada) pero el pedido YA está en chequeo: sin esta fila el lote recién asignado nunca aparece en la
+      // pantalla de chequeo. Se crea para el chequeador que ya tiene el pedido.
+      if (chequeos.length === 0 && info.status_pedido_alm === 'CH') {
+        const [otro] = await dbLocal.query<any>(`
+          SELECT c.id_empleado FROM detalle_pedido_almacen_chequeo c
+          JOIN detalle_pedido_almacen d ON d.id_detalle_pedido_almacen = c.id_detalle_pedido_almacen
+          WHERE d.id_pedido_almacen = :p AND c.estado <> 'CANCELADO'
+          ORDER BY c.fecha_asignado DESC LIMIT 1`,
+          { replacements: { p: info.id_pedido_alm }, type: QueryTypes.SELECT, transaction: t });
+        if (otro?.id_empleado) {
+          await Detalle_Pedido_Almacen_ChequeoModel.create({
+            id_detalle_pedido_almacen,
+            id_detalle_pedido_almacen_lote: lineaLote.id_detalle_pedido_almacen_lote,
+            cant_surtida_lote: cant,
+            cant_chequeada: 0,
+            id_empleado: otro.id_empleado,
             estado: 'ASIGNADO',
             fecha_asignado: new Date(),
             inicio: null,

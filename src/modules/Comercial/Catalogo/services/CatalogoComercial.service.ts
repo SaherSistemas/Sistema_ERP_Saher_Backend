@@ -10,6 +10,7 @@ import { ICompraAgrupada } from '../../../../interface/LotesYCaducidad/Lote_Arti
 import Stock_Ubicacion_Lote from '../../../Inventario/Stock/model/Stock_Ubicacion_Lote';
 import LoteArticuloSucursal from '../../../Inventario/Lotes/model/Lote_Articulo_Sucursal';
 import Articulo from '../../../Catalogos/Articulos/model/Articulo';
+import { SugerenciaBusquedaService } from './SugerenciaBusqueda.service';
 import Detalle_Compra_Solicitado from '../../../Compras/Ordenes-Compra/model/Detalle_Compra_Solicitado';
 import DetalleListaPrecio from '../../Precios/model/Detalle_Lista_Precio';
 import Detalle_Pedido_Almacen from '../../../Almacen/Pedido/model/Detalle_Pedido_Almacen';
@@ -105,7 +106,8 @@ export const CatalogoComercialService = {
                     'des_artic',
                     'des_gener_artic',
                     'tipo_de_iva',
-                    'cod_int_artic'
+                    'cod_int_artic',
+                    'cod_barr_artic'
                 ],
                 required: true,
             }],
@@ -117,6 +119,7 @@ export const CatalogoComercialService = {
                 'articulo.des_gener_artic',
                 'articulo.tipo_de_iva',
                 'articulo.cod_int_artic',
+                'articulo.cod_barr_artic',
             ],
 
             // OJO: para ordenar por alias agregado, es mejor literal con raw:true
@@ -325,6 +328,7 @@ export const CatalogoComercialService = {
                 descripcion_generica: r['articulo.des_gener_artic'],
                 iva: r['articulo.tipo_de_iva'],
                 codigo_interno: r['articulo.cod_int_artic'],
+                codigo_barras: String(r['articulo.cod_barr_artic'] ?? '').trim(),
 
                 existencia_total: stock.existencia_total,
                 existencia_disponible: stock.existencia_disponible,
@@ -368,7 +372,8 @@ export const CatalogoComercialService = {
 
         const totalPages = Math.ceil(total / limit);
         if (total === 0) {
-            return { items: [], totalPages: 0, total: 0 };
+            // Nada coincide: se ofrecen palabras parecidas por si fue un error al escribir
+            return { items: [], totalPages: 0, total: 0, sugerencias: await SugerenciaBusquedaService.sugerir(nombre) };
         }
 
         // 2) Traer artículos paginados con existencias (LEFT JOIN stock)
@@ -585,7 +590,7 @@ export const CatalogoComercialService = {
         // 3️⃣ Traer artículos
         const articulos = await Articulo.findAll({
             where: { id_artic: { [Op.in]: idsArticulos } },
-            attributes: ['id_artic', 'des_artic', 'des_gener_artic', 'tipo_de_iva', 'cod_int_artic'],
+            attributes: ['id_artic', 'des_artic', 'des_gener_artic', 'tipo_de_iva', 'cod_int_artic', 'cod_barr_artic'],
             raw: true,
         });
 
@@ -658,6 +663,7 @@ export const CatalogoComercialService = {
                 descripcion_generica: a.des_gener_artic,
                 iva: a.tipo_de_iva,
                 codigo_interno: a.cod_int_artic,
+                codigo_barras: String(a.cod_barr_artic ?? '').trim(),
                 existencia_total: Number(stock?.existencia_total ?? 0),
                 existencia_disponible: Number(stock?.existencia_disponible ?? 0),
                 fecha_caduca_mas_corta: lote?.fecha ?? null,

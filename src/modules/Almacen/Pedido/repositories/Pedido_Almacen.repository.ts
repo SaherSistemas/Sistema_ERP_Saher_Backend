@@ -183,13 +183,15 @@ export const Pedido_AlmacenRepository = {
     const inicioDia = new Date(`${fecha}T00:00:00.000`);
     const finDia = new Date(`${fecha}T23:59:59.999`);
 
-    return await Pedido_Almacen.findAll({
-      attributes: ['id_pedido_alm', 'cod_int_pedido_alm', 'id_cliente_pedido_alm', 'status_pedido_alm', 'fecha_facturado_pedido_alm', 'createdAt'],
+    const pedidos = await Pedido_Almacen.findAll({
+      attributes: ['id_pedido_alm', 'cod_int_pedido_alm', 'id_cliente_pedido_alm', 'status_pedido_alm', 'fecha_facturado_pedido_alm', 'fecha_capturado_alm', 'inicio_surtido', 'createdAt'],
       where: {
         id_agente_pedido_alm: id_agente,
-        createdAt: {
-          [Op.between]: [inicioDia, finDia]
-        }
+        // Los del día: creados ese día, o emitidos (pasaron a Capturado) ese día aunque se hayan empezado a crear antes
+        [Op.or]: [
+          { createdAt: { [Op.between]: [inicioDia, finDia] } },
+          { fecha_capturado_alm: { [Op.between]: [inicioDia, finDia] } },
+        ],
       },
       include: [
         {
@@ -198,6 +200,112 @@ export const Pedido_AlmacenRepository = {
         }
       ],
       order: [['createdAt', 'ASC']]
+    });
+    if (!pedidos.length) return pedidos;
+
+    // Resumen de cada pedido para la lista: total, renglones, lo negado (solo cuando ya se surtió) y su factura
+    const ids = pedidos.map(p => p.id_pedido_alm);
+    const resumen = await dbLocal.query<any>(`
+      SELECT d.id_pedido_almacen AS id,
+             COUNT(*)::int AS renglones,
+             COALESCE(SUM(d.precio_venta * d.cant_pedida), 0) AS total,
+             COALESCE(SUM(d.precio_venta * GREATEST(0, d.cant_pedida - COALESCE(ch.chequeada, 0))), 0) AS monto_negado,
+             COUNT(*) FILTER (WHERE d.cant_pedida - COALESCE(ch.chequeada, 0) > 0)::int AS renglones_negados
+      FROM detalle_pedido_almacen d
+      LEFT JOIN LATERAL (
+        SELECT SUM(c.cant_chequeada) AS chequeada FROM detalle_pedido_almacen_chequeo c
+        WHERE c.id_detalle_pedido_almacen = d.id_detalle_pedido_almacen AND c.estado <> 'CANCELADO'
+      ) ch ON true
+      WHERE d.id_pedido_almacen IN (:ids)
+      GROUP BY d.id_pedido_almacen
+    `, { replacements: { ids }, type: QueryTypes.SELECT });
+    const facturas = await dbLocal.query<any>(`
+      SELECT DISTINCT ON (f.id_pedido_alm) f.id_pedido_alm AS id, f.folio_factura
+      FROM facturas f WHERE f.id_pedido_alm IN (:ids) AND COALESCE(f.estatus_factura, '') <> 'CAN'
+      ORDER BY f.id_pedido_alm, f.fecha_emision DESC
+    `, { replacements: { ids }, type: QueryTypes.SELECT });
+    const porId = new Map<string, any>(resumen.map((r: any) => [r.id, r]));
+
+    // ── Hora estimada de "Listo" para lo que sigue en proceso ──
+    // Tiempos históricos del almacén: ≈0.7 min por renglón al surtir y ≈0.13 min por renglón al chequear.
+    // En fila: el trabajo de los pedidos que van antes se reparte entre los surtidores (SURTIDORES).
+    const MIN_SURTIR_RENGLON = 0.7;
+    const MIN_CHEQUEO_RENGLON = 0.13;
+    const SURTIDORES = 3;
+    const enFilaOrden = await Pedido_Almacen.findAll({
+      attributes: ['id_pedido_alm'],
+      where: { status_pedido_alm: 'CA', inicio_surtido: null },
+      order: await ordenPorSurtir(),
+      raw: true,
+    }) as any[];
+    const idsFila = enFilaOrden.map(x => x.id_pedido_alm);
+    const renglonesFila = new Map<string, number>();
+    if (idsFila.length) {
+      const rf = await dbLocal.query<any>(
+        `SELECT id_pedido_almacen AS id, COUNT(*)::int AS renglones FROM detalle_pedido_almacen WHERE id_pedido_almacen IN (:ids) GROUP BY id_pedido_almacen`,
+        { replacements: { ids: idsFila }, type: QueryTypes.SELECT });
+      rf.forEach((x: any) => renglonesFila.set(x.id, Number(x.renglones)));
+    }
+    // Fila de chequeo: un solo checador va revisando los pedidos en el orden en que terminaron de surtirse
+    const enChequeo = await Pedido_Almacen.findAll({
+      attributes: ['id_pedido_alm'],
+      where: { status_pedido_alm: 'CH' },
+      order: [[literal(`"Pedido_Almacen"."fin_surtido"`), 'ASC NULLS LAST'], ['updatedAt', 'ASC']],
+      raw: true,
+    }) as any[];
+    const idsChequeo = enChequeo.map(x => x.id_pedido_alm);
+    const renglonesChequeo = new Map<string, number>();
+    if (idsChequeo.length) {
+      const rc = await dbLocal.query<any>(
+        `SELECT id_pedido_almacen AS id, COUNT(*)::int AS renglones FROM detalle_pedido_almacen WHERE id_pedido_almacen IN (:ids) GROUP BY id_pedido_almacen`,
+        { replacements: { ids: idsChequeo }, type: QueryTypes.SELECT });
+      rc.forEach((x: any) => renglonesChequeo.set(x.id, Number(x.renglones)));
+    }
+    // Minutos de chequeo que ya hay acumulados en la fila (lo que alguien nuevo tendría que esperar)
+    const minutosChequeoPendientes = idsChequeo.reduce((t, id) => t + (renglonesChequeo.get(id) ?? 0) * MIN_CHEQUEO_RENGLON, 0);
+    const redondear5 = (m: number) => Math.max(5, Math.ceil(m / 5) * 5);
+    const estimar = (p: any, reng: number): { minutos: number | null; lugar: number | null } => {
+      const st = p.status_pedido_alm;
+      if (st === 'CH') {
+        const idx = idsChequeo.indexOf(p.id_pedido_alm);
+        const antes = idx > 0 ? idsChequeo.slice(0, idx).reduce((t, id) => t + (renglonesChequeo.get(id) ?? 0), 0) : 0;
+        return { minutos: redondear5((antes + reng) * MIN_CHEQUEO_RENGLON), lugar: idx >= 0 ? idx + 1 : null };
+      }
+      if (st === 'SU' || (st === 'CA' && p.inicio_surtido)) {
+        const transcurrido = p.inicio_surtido ? (Date.now() - new Date(p.inicio_surtido).getTime()) / 60000 : 0;
+        const surtido = Math.max(0, reng * MIN_SURTIR_RENGLON - transcurrido);
+        const esperaChequeo = Math.max(0, minutosChequeoPendientes - surtido);
+        return { minutos: redondear5(surtido + esperaChequeo + reng * MIN_CHEQUEO_RENGLON), lugar: null };
+      }
+      if (st === 'CA') {
+        const idx = idsFila.indexOf(p.id_pedido_alm);
+        if (idx < 0) return { minutos: null, lugar: null };
+        const antes = idsFila.slice(0, idx).reduce((t, id) => t + (renglonesFila.get(id) ?? 0), 0);
+        const espera = (antes * MIN_SURTIR_RENGLON) / SURTIDORES;
+        const surtido = espera + reng * MIN_SURTIR_RENGLON;
+        const esperaChequeo = Math.max(0, minutosChequeoPendientes - surtido);
+        return { minutos: redondear5(surtido + esperaChequeo + reng * MIN_CHEQUEO_RENGLON), lugar: idx + 1 };
+      }
+      return { minutos: null, lugar: null };
+    };
+    const folioPorId = new Map<string, any>(facturas.map((f: any) => [f.id, f.folio_factura]));
+    // Lo negado solo se conoce cuando el pedido ya se surtió/chequeó (igual que en el detalle)
+    const SURTIDO_TERMINADO = ['FA', 'EM', 'EN', 'TR', 'NE'];
+
+    return pedidos.map(p => {
+      const r = porId.get(p.id_pedido_alm);
+      const terminado = SURTIDO_TERMINADO.includes(p.status_pedido_alm);
+      const est = estimar(p, Number(r?.renglones ?? 0));
+      return {
+        ...(p.toJSON() as any),
+        total_pedido: Number(r?.total ?? 0),
+        renglones: Number(r?.renglones ?? 0),
+        monto_negado: terminado ? Number(r?.monto_negado ?? 0) : 0,
+        renglones_negados: terminado ? Number(r?.renglones_negados ?? 0) : 0,
+        folio_factura: folioPorId.get(p.id_pedido_alm) ?? null,
+        minutos_para_listo: est.minutos,
+        lugar_en_fila: est.lugar,
+      };
     });
   },
   getPedidoMasUrgentePorSurtir: async () => {

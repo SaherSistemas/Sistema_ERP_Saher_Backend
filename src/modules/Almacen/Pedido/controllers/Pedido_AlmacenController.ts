@@ -2,6 +2,10 @@ import { AnalisisJuntarService } from '../services/AnalisisJuntar.service';
 import { AcumularPedidosService } from '../services/AcumularPedidos.service';
 import { PedidosRecomendadosService } from '../services/PedidosRecomendados.service';
 import type { Request, Response } from 'express';
+import fs from 'fs';
+import { Op } from 'sequelize';
+import Facturas from '../../../Facturas/model/Facturas.model';
+import { FacturacionService } from '../../../Facturas/services/Facturacion.service';
 import { Pedido_AlmacenService, _generarTraspasoCheckeado } from '../services/Pedido_Almacen.service';
 import { ActualizarDetallesPedidoRequest } from '../interface/Pedido_Almacen';
 import { io } from '../../../../server_ws';
@@ -14,7 +18,8 @@ import Autorizacion_Credito from '../../../Facturas/model/Autorizacion_Credito.m
 import { Pedido_AlmacenRepository } from '../repositories/Pedido_Almacen.repository';
 import { CalculoNecesariosService } from '../services/CalculoNecesarios.service';
 import { ReabastoSucursalService } from '../services/ReabastoSucursal.service';
-
+
+
 // Juntar, acumular y pedidos recomendados: solo administradores (prioridad <= 2), igual que en el resto del sistema
 const soloAdmin = (req: AuthedRequest, res: Response): boolean => {
   if (req.user?.prioridad == null || Number(req.user.prioridad) > 2) {
@@ -319,6 +324,36 @@ export class Pedido_AlmacenController {
     }
   }
   // GET paginado (si lo necesitas)
+  // PDF de la factura de un pedido (para que el agente la vea desde su lista de pedidos)
+  static getFacturaPdfPedido = async (req: Request, res: Response) => {
+    try {
+      const { id_pedido_alm } = req.params;
+      const factura = await Facturas.findOne({
+        where: { id_pedido_alm, estatus_factura: { [Op.ne]: 'CAN' } } as any,
+        order: [['fecha_emision', 'DESC']],
+      });
+      if (!factura) { res.status(404).json({ message: 'Este pedido todavía no tiene factura.' }); return; }
+      const nombre = `factura-${factura.folio_factura}.pdf`;
+      if (factura.pdf_url && fs.existsSync(factura.pdf_url)) {
+        res.setHeader('Content-Type', 'application/pdf');
+        res.setHeader('Content-Disposition', `inline; filename="${nombre}"`);
+        fs.createReadStream(factura.pdf_url).pipe(res);
+        return;
+      }
+      if (factura.xml_url && fs.existsSync(factura.xml_url)) {
+        const { buffer } = await FacturacionService.generarPdfDetalleSAT(factura.id_factura);
+        res.setHeader('Content-Type', 'application/pdf');
+        res.setHeader('Content-Disposition', `inline; filename="${nombre}"`);
+        res.setHeader('Content-Length', buffer.length);
+        res.send(buffer);
+        return;
+      }
+      res.status(404).json({ message: 'Esta factura todavía no tiene PDF generado.' });
+    } catch (error: any) {
+      console.log(error);
+      res.status(500).json({ message: error?.message ?? 'Error al obtener la factura.' });
+    }
+  };
   static getAllPorDiaAgente = async (req: Request, res: Response) => {
     try {
       const { fecha, id_user } = req.query as {
@@ -466,6 +501,25 @@ export class Pedido_AlmacenController {
     }
   };
 
+  // PUT /cancelar-cotizacion  { id_pedido } — manda una cotización a Cancelado (solo si sigue en cotización)
+  static cancelarCotizacion = async (req: Request, res: Response): Promise<void> => {
+    try {
+      const { id_pedido } = req.body;
+      const actual = await Pedido_Almacen.findByPk(id_pedido, { attributes: ['id_pedido_alm', 'status_pedido_alm'] });
+      if (!actual) { res.status(404).json({ mensaje: 'Pedido no encontrado.' }); return; }
+      if (actual.status_pedido_alm === 'CN') { res.status(200).json({ mensaje: 'La cotización ya estaba cancelada.' }); return; }
+      if (actual.status_pedido_alm !== 'CO') {
+        res.status(409).json({ mensaje: 'Este pedido ya no está en cotización (ya fue autorizado o enviado a almacén). Actualiza la lista de pedidos.' });
+        return;
+      }
+      await Pedido_AlmacenService.cambiarStatus(id_pedido, 'CN');
+      res.status(200).json({ mensaje: 'Cotización cancelada.' });
+    } catch (error: any) {
+      console.error(error);
+      res.status(Number(error?.status) || 500).json({ mensaje: error.message || 'Error al cancelar la cotización.' });
+    }
+  };
+
   static verificarCredito = async (req: Request, res: Response) => {
     try {
       const { id_pedido } = req.body;
@@ -474,6 +528,16 @@ export class Pedido_AlmacenController {
     } catch (error: any) {
       console.error(error);
       res.status(500).json({ mensaje: error.message || 'Error al verificar crédito.' });
+    }
+  };
+
+  // GET /almacen/pedido/credito-cliente/:id_cliente?excluir=id_pedido
+  static getCreditoCliente = async (req: Request, res: Response) => {
+    try {
+      const excluir = typeof req.query.excluir === 'string' && req.query.excluir ? req.query.excluir : undefined;
+      res.json(await Pedido_AlmacenService.getCreditoCliente(req.params.id_cliente, excluir));
+    } catch (error: any) {
+      res.status(error?.status ?? 500).json({ mensaje: error?.message ?? 'Error al consultar el crédito.' });
     }
   };
 
@@ -841,6 +905,18 @@ export class Pedido_AlmacenController {
     } catch (error: any) {
       console.error(error);
       res.status(500).json({ mensaje: error.message || 'Error al revisar los pedidos.' });
+    }
+  };
+
+  // GET /pedido/analisis-juntar/manual?ids=a,b — análisis de dos pedidos elegidos a mano (solo consulta)
+  static getAnalisisJuntarManual = async (req: AuthedRequest, res: Response) => {
+    try {
+      if (!soloAdmin(req, res)) return;
+      const ids = String(req.query.ids ?? '').split(',').map(x => x.trim()).filter(Boolean);
+      res.json(await AnalisisJuntarService.analizarManual(ids));
+    } catch (error: any) {
+      console.error(error);
+      res.status(error?.status ?? 500).json({ mensaje: error?.message ?? 'Error al revisar los pedidos.' });
     }
   };
 

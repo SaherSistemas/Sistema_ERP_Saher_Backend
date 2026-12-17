@@ -6,7 +6,8 @@ const num = (v: unknown) => Number(v ?? 0) || 0;
 
 // Pedidos que de verdad sostienen piezas apartadas: surtidos/chequeados/empacados y aún sin facturar
 // (mismo criterio que Existencias por Ubicación → "Apartadas sin pedido").
-const PEDIDO_ACTIVO_SQL = `pa.status_pedido_alm IN ('SU', 'CH', 'EM') AND pa.fecha_facturado_pedido_alm IS NULL`;
+// Surtido por celular: el pedido sigue en CA (con inicio_surtido) hasta que se surte la última línea; también sostiene apartadas.
+const PEDIDO_ACTIVO_SQL = `(pa.status_pedido_alm IN ('SU', 'CH', 'EM') OR (pa.status_pedido_alm = 'CA' AND pa.inicio_surtido IS NOT NULL)) AND pa.fecha_facturado_pedido_alm IS NULL`;
 
 // Detalle de la tarjeta "Apartada (pedidos)" del Tablero: qué piezas están apartadas, de qué lote y ubicación,
 // y qué pedido las tiene. Lo apartado que ningún pedido sostiene se marca aparte (queda "sin pedido").
